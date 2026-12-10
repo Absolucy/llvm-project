@@ -221,6 +221,8 @@ perTargetRuntimeDirForMachineType(MachineTypes mt) {
     return {"x86_64-pc-windows-msvc"};
   case I386:
     return {"i686-pc-windows-msvc", "i386-pc-windows-msvc"};
+  case POWERPC:
+    return {"powerpcle-pc-windows-msvc", "powerpc-pc-windows-msvc"};
   default:
     return {};
   }
@@ -2239,6 +2241,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       Err(ctx) << "/align: not a power of two: " << StringRef(arg->getValue());
     if (!args.hasArg(OPT_driver))
       Warn(ctx) << "/align specified without /driver; image may not run";
+    if (!args.hasArg(OPT_filealign) && config->align < config->fileAlign)
+      config->fileAlign = config->align;
   }
 
   // Handle /aligncomm
@@ -2467,6 +2471,20 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
   config->wordsize = config->is64() ? 8 : 4;
 
+  // Windows NT 4.0 is the primary OS target for PowerPC PE/COFF; default OS
+  // and subsystem versions to 4.0 unless explicitly specified.
+  if (config->machine == POWERPC) {
+    auto *subsysArg = args.getLastArg(OPT_subsystem);
+    if (!subsysArg || !StringRef(subsysArg->getValue()).contains(',')) {
+      config->majorSubsystemVersion = 4;
+      config->minorSubsystemVersion = 0;
+    }
+    if (!args.hasArg(OPT_osversion)) {
+      config->majorOSVersion = config->majorSubsystemVersion;
+      config->minorOSVersion = config->minorSubsystemVersion;
+    }
+  }
+
   if (config->printSearchPaths) {
     SmallString<256> buffer;
     raw_svector_ostream stream(buffer);
@@ -2490,8 +2508,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errorCount())
     return;
 
-  // Handle /RELEASE
-  if (args.hasArg(OPT_release))
+  // Handle /RELEASE (and /DRIVER / /SUBSYSTEM:NATIVE, where Windows NT
+  // requires a valid PE checksum to load kernel/native images).
+  if (args.hasArg(OPT_release) || config->driver ||
+      config->subsystem == IMAGE_SUBSYSTEM_NATIVE)
     config->writeCheckSum = true;
 
   // Handle /safeseh, x86 only, on by default, except for mingw.
@@ -2709,6 +2729,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       symtab.addAbsolute("___safe_se_handler_table", 0);
       symtab.addAbsolute("___safe_se_handler_count", 0);
     }
+    if (symtab.machine == POWERPC)
+      symtab.addSynthetic(".toc", nullptr);
 
     symtab.addAbsolute(symtab.mangle("__guard_fids_count"), 0);
     symtab.addAbsolute(symtab.mangle("__guard_fids_table"), 0);

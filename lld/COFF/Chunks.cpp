@@ -410,6 +410,182 @@ void SectionChunk::applyRelMIPS(uint8_t *off, uint16_t type, OutputSection *os,
   }
 }
 
+static void applyPPCBranchHint(uint32_t &inst, uint16_t type, int64_t disp) {
+  if (type & IMAGE_REL_PPC_BRTAKEN) {
+    if (disp >= 0)
+      inst |= 0x00200000u;
+    else
+      inst &= ~0x00200000u;
+  } else if (type & IMAGE_REL_PPC_BRNTAKEN) {
+    if (disp < 0)
+      inst |= 0x00200000u;
+    else
+      inst &= ~0x00200000u;
+  }
+}
+
+void SectionChunk::applyRelPPC(uint8_t *off, const coff_relocation &rel,
+                               Defined *sym, OutputSection *os, uint64_t s,
+                               uint64_t p, uint64_t imageBase,
+                               const coff_relocation *pairRel) const {
+  COFFLinkerContext &ctx = file->symtab.ctx;
+  uint16_t type = rel.Type;
+  uint16_t baseType = type & IMAGE_REL_PPC_TYPEMASK;
+  bool neg = (type & IMAGE_REL_PPC_NEG) != 0;
+  int64_t va = static_cast<int64_t>(s + imageBase);
+  int64_t rvaVal = static_cast<int64_t>(s);
+  if (neg) {
+    va = -va;
+    rvaVal = -rvaVal;
+  }
+
+  switch (baseType) {
+  case IMAGE_REL_PPC_ABSOLUTE:
+  case IMAGE_REL_PPC_IMGLUE:
+  case IMAGE_REL_PPC_PAIR:
+    break;
+  case IMAGE_REL_PPC_ADDR64:
+    add64(off, static_cast<uint64_t>(va));
+    break;
+  case IMAGE_REL_PPC_ADDR32:
+    add32(off, static_cast<uint32_t>(va));
+    break;
+  case IMAGE_REL_PPC_ADDR24: {
+    uint32_t orig = read32le(off);
+    int64_t v = SignExtend64<26>(orig & 0x03FFFFFCu) + va;
+    if ((v & 3) || !isInt<26>(v))
+      error("relocation out of range in " + toString(file));
+    write32le(off, (orig & ~0x03FFFFFCu) | (static_cast<uint32_t>(v) & 0x03FFFFFCu));
+    break;
+  }
+  case IMAGE_REL_PPC_ADDR16:
+  case IMAGE_REL_PPC_REFLO:
+    add16(off, static_cast<uint16_t>(va));
+    break;
+  case IMAGE_REL_PPC_ADDR14: {
+    uint32_t orig = read32le(off);
+    int64_t v = SignExtend64<16>(orig & 0x0000FFFCu) + va;
+    if ((v & 3) || !isInt<16>(v))
+      error("relocation out of range in " + toString(file));
+    orig = (orig & ~0x0000FFFCu) | (static_cast<uint32_t>(v) & 0x0000FFFCu);
+    applyPPCBranchHint(orig, type, v);
+    write32le(off, orig);
+    break;
+  }
+  case IMAGE_REL_PPC_REL24: {
+    // PowerPC PE/COFF encodes (addend - rel.VirtualAddress) in the instruction's
+    // LI field (pcrel_offset = true), so adding (S - sectionRVA) produces
+    // (S + addend) - (sectionRVA + rel.VirtualAddress) = S + addend - P.
+    uint32_t orig = read32le(off);
+    int64_t origLI = SignExtend64<26>(orig & 0x03FFFFFCu);
+    int64_t v = origLI + static_cast<int64_t>(s) - static_cast<int64_t>(rva);
+    if ((v & 3) || !isInt<26>(v))
+      error("relocation out of range in " + toString(file));
+    write32le(off, (orig & ~0x03FFFFFCu) | (static_cast<uint32_t>(v) & 0x03FFFFFCu));
+    break;
+  }
+  case IMAGE_REL_PPC_REL14: {
+    uint32_t orig = read32le(off);
+    int64_t origBD = SignExtend64<16>(orig & 0x0000FFFCu);
+    int64_t v = origBD + static_cast<int64_t>(s) - static_cast<int64_t>(rva);
+    if ((v & 3) || !isInt<16>(v))
+      error("relocation out of range in " + toString(file));
+    orig = (orig & ~0x0000FFFCu) | (static_cast<uint32_t>(v) & 0x0000FFFCu);
+    applyPPCBranchHint(orig, type, v);
+    write32le(off, orig);
+    break;
+  }
+  case IMAGE_REL_PPC_TOCREL16:
+  case IMAGE_REL_PPC_TOCREL14: {
+    if (!ctx.ppcTocSym) {
+      error("missing .toc symbol for TOC-relative relocation in " +
+            toString(file));
+      break;
+    }
+    int64_t targetRVA = static_cast<int64_t>(s);
+    if (!(type & IMAGE_REL_PPC_TOCDEFN)) {
+      std::optional<uint32_t> slotOff =
+          ctx.ppcTocChunk ? ctx.ppcTocChunk->getEntryOffset(sym) : std::nullopt;
+      if (!slotOff) {
+        error("missing TOC slot for symbol " + toString(ctx, *sym) + " in " +
+              toString(file));
+        break;
+      }
+      targetRVA = static_cast<int64_t>(ctx.ppcTocChunk->getRVA() + *slotOff);
+    }
+    int64_t delta = targetRVA - static_cast<int64_t>(ctx.ppcTocSym->getRVA());
+    if (neg)
+      delta = -delta;
+    uint32_t orig = read32le(off);
+    if (baseType == IMAGE_REL_PPC_TOCREL16) {
+      int64_t v = SignExtend64<16>(orig & 0xFFFFu) + delta;
+      if (!isInt<16>(v))
+        error("TOC relocation out of range in " + toString(file));
+      write16le(off, static_cast<uint16_t>(v));
+    } else {
+      int64_t v = SignExtend64<16>(orig & 0xFFFCu) + delta;
+      if ((v & 3) || !isInt<16>(v))
+        error("TOC relocation out of range in " + toString(file));
+      write32le(off, (orig & ~0xFFFCu) | (static_cast<uint32_t>(v) & 0xFFFCu));
+    }
+    break;
+  }
+  case IMAGE_REL_PPC_ADDR32NB:
+    add32(off, static_cast<uint32_t>(rvaVal));
+    break;
+  case IMAGE_REL_PPC_SECREL:
+    applySecRel(this, off, os, s);
+    break;
+  case IMAGE_REL_PPC_SECTION:
+    applySecIdx(off, os, ctx.outputSections.size());
+    break;
+  case IMAGE_REL_PPC_IFGLUE: {
+    auto it = ctx.ppcGlueRestoreInst.find(sym);
+    if (it != ctx.ppcGlueRestoreInst.end()) {
+      write32le(off, it->second);
+    } else if (isa<DefinedImportThunk>(sym)) {
+      // lwz r2, 4(r1)
+      write32le(off, 0x80410004u);
+    }
+    break;
+  }
+  case IMAGE_REL_PPC_SECREL16:
+  case IMAGE_REL_PPC_SECRELLO:
+    if (checkSecRel(this, os)) {
+      int64_t secOff = static_cast<int64_t>(s - os->getRVA());
+      if (neg)
+        secOff = -secOff;
+      add16(off, static_cast<uint16_t>(secOff));
+    }
+    break;
+  case IMAGE_REL_PPC_REFHI: {
+    int32_t lo = pairRel ? static_cast<int16_t>(pairRel->VirtualAddress) : 0;
+    uint32_t existingHi = read16le(off);
+    int32_t val =
+        static_cast<int32_t>((existingHi << 16) + lo) + static_cast<int32_t>(va);
+    uint16_t hi = static_cast<uint16_t>((val + (pairRel ? 0x8000 : 0)) >> 16);
+    write16le(off, hi);
+    break;
+  }
+  case IMAGE_REL_PPC_SECRELHI:
+    if (checkSecRel(this, os)) {
+      int64_t secOff = static_cast<int64_t>(s - os->getRVA());
+      if (neg)
+        secOff = -secOff;
+      int32_t lo = pairRel ? static_cast<int16_t>(pairRel->VirtualAddress) : 0;
+      uint32_t existingHi = read16le(off);
+      int32_t val = static_cast<int32_t>((existingHi << 16) + lo) +
+                    static_cast<int32_t>(secOff);
+      uint16_t hi = static_cast<uint16_t>((val + (pairRel ? 0x8000 : 0)) >> 16);
+      write16le(off, hi);
+    }
+    break;
+  default:
+    error("unsupported relocation type 0x" + Twine::utohexstr(type) + " in " +
+          toString(file));
+  }
+}
+
 static void maybeReportRelocationToDiscarded(const SectionChunk *fromChunk,
                                              Defined *sym,
                                              const coff_relocation &rel,
@@ -455,7 +631,25 @@ void SectionChunk::writeTo(uint8_t *buf) const {
 
   // Apply relocations.
   size_t inputSize = getSize();
-  for (const coff_relocation &rel : getRelocs()) {
+  ArrayRef<coff_relocation> relocs = getRelocs();
+  bool isPPC = getArch() == Triple::ppcle;
+  for (size_t i = 0, e = relocs.size(); i < e; ++i) {
+    const coff_relocation &rel = relocs[i];
+    const coff_relocation *pairRel = nullptr;
+    if (isPPC) {
+      uint16_t baseType = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+      // IMAGE_REL_PPC_IMGLUE carries the TOC restore instruction in
+      // VirtualAddress and IMAGE_REL_PPC_PAIR carries the low 16-bit addend
+      // for a preceding REFHI/SECRELHI; neither is a section offset.
+      if (baseType == IMAGE_REL_PPC_IMGLUE || baseType == IMAGE_REL_PPC_PAIR)
+        continue;
+      if ((baseType == IMAGE_REL_PPC_REFHI ||
+           baseType == IMAGE_REL_PPC_SECRELHI) &&
+          i + 1 < e &&
+          (relocs[i + 1].Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_PAIR)
+        pairRel = &relocs[i + 1];
+    }
+
     // Check for an invalid relocation offset. This check isn't perfect, because
     // we don't have the relocation size, which is only known after checking the
     // machine and relocation type. As a result, a relocation may overwrite the
@@ -465,12 +659,12 @@ void SectionChunk::writeTo(uint8_t *buf) const {
       continue;
     }
 
-    applyRelocation(buf + rel.VirtualAddress, rel);
+    applyRelocation(buf + rel.VirtualAddress, rel, pairRel);
   }
 }
 
-void SectionChunk::applyRelocation(uint8_t *off,
-                                   const coff_relocation &rel) const {
+void SectionChunk::applyRelocation(uint8_t *off, const coff_relocation &rel,
+                                   const coff_relocation *pairRel) const {
   auto *sym = dyn_cast_or_null<Defined>(file->getSymbol(rel.SymbolTableIndex));
 
   // Get the output section of the symbol for this relocation.  The output
@@ -510,6 +704,9 @@ void SectionChunk::applyRelocation(uint8_t *off,
     break;
   case Triple::mipsel:
     applyRelMIPS(off, rel.Type, os, s, p, imageBase);
+    break;
+  case Triple::ppcle:
+    applyRelPPC(off, rel, sym, os, s, p, imageBase, pairRel);
     break;
   default:
     llvm_unreachable("unknown machine type");
@@ -599,6 +796,23 @@ static uint8_t getBaserelType(const coff_relocation &rel,
     return IMAGE_REL_BASED_ABSOLUTE;
   case Triple::mipsel:
     return IMAGE_REL_BASED_ABSOLUTE;
+  case Triple::ppcle: {
+    if (rel.Type & IMAGE_REL_PPC_NEG)
+      return IMAGE_REL_BASED_ABSOLUTE;
+    switch (rel.Type & IMAGE_REL_PPC_TYPEMASK) {
+    case IMAGE_REL_PPC_ADDR64:
+      return IMAGE_REL_BASED_DIR64;
+    case IMAGE_REL_PPC_ADDR32:
+      return IMAGE_REL_BASED_HIGHLOW;
+    case IMAGE_REL_PPC_ADDR16:
+    case IMAGE_REL_PPC_REFLO:
+      return IMAGE_REL_BASED_LOW;
+    case IMAGE_REL_PPC_REFHI:
+      return IMAGE_REL_BASED_HIGH;
+    default:
+      return IMAGE_REL_BASED_ABSOLUTE;
+    }
+  }
   default:
     llvm_unreachable("unknown machine type");
   }
@@ -609,13 +823,26 @@ static uint8_t getBaserelType(const coff_relocation &rel,
 // fixed by the loader if load-time relocation is needed.
 // Only called when base relocation is enabled.
 void SectionChunk::getBaserels(std::vector<Baserel> *res) {
-  for (const coff_relocation &rel : getRelocs()) {
-    uint8_t ty = getBaserelType(rel, getArch());
+  Triple::ArchType arch = getArch();
+  ArrayRef<coff_relocation> relocs = getRelocs();
+  COFFLinkerContext &ctx = file->symtab.ctx;
+  for (size_t i = 0, e = relocs.size(); i < e; ++i) {
+    const coff_relocation &rel = relocs[i];
+    uint8_t ty = getBaserelType(rel, arch);
     if (ty == IMAGE_REL_BASED_ABSOLUTE)
       continue;
     Symbol *target = file->getSymbol(rel.SymbolTableIndex);
     if (!isa_and_nonnull<Defined>(target) || isa<DefinedAbsolute>(target))
       continue;
+    if (arch == Triple::ppcle && ty == IMAGE_REL_BASED_HIGH && i + 1 < e &&
+        (relocs[i + 1].Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_PAIR) {
+      int32_t lo = static_cast<int16_t>(relocs[i + 1].VirtualAddress);
+      uint64_t s = cast<Defined>(target)->getRVA();
+      uint16_t extra = static_cast<uint16_t>(lo + s + ctx.config.imageBase);
+      res->emplace_back(rva + rel.VirtualAddress, IMAGE_REL_BASED_HIGHADJ,
+                        extra);
+      continue;
+    }
     res->emplace_back(rva + rel.VirtualAddress, ty);
   }
 
@@ -623,7 +850,6 @@ void SectionChunk::getBaserels(std::vector<Baserel> *res) {
   // config of a hybrid ARM64X image. Its value will be set in prepareLoadConfig
   // to match the value in the EC load config, which is expected to be
   // a relocatable pointer to the __chpe_metadata symbol.
-  COFFLinkerContext &ctx = file->symtab.ctx;
   if (ctx.config.machine == ARM64X && ctx.hybridSymtab->loadConfigSym &&
       ctx.hybridSymtab->loadConfigSym->getChunk() == this &&
       ctx.symtab.loadConfigSym &&
@@ -705,6 +931,15 @@ static int getRuntimePseudoRelocSize(uint16_t type, Triple::ArchType arch) {
     case IMAGE_REL_ARM64_ADDR64:
       return 64;
     case IMAGE_REL_ARM64_ADDR32:
+      return 32;
+    default:
+      return 0;
+    }
+  case Triple::ppcle:
+    switch (type & IMAGE_REL_PPC_TYPEMASK) {
+    case IMAGE_REL_PPC_ADDR64:
+      return 64;
+    case IMAGE_REL_PPC_ADDR32:
       return 32;
     default:
       return 0;
@@ -901,6 +1136,31 @@ void ImportThunkChunkARM::writeTo(uint8_t *buf) const {
   applyMOV32T(buf, impSymbol->getRVA() + ctx.config.imageBase);
 }
 
+void ImportThunkChunkPPC::writeTo(uint8_t *buf) const {
+  memcpy(buf, importThunkPPC, sizeof(importThunkPPC));
+  int64_t tocRVA =
+      ctx.ppcTocSym ? static_cast<int64_t>(ctx.ppcTocSym->getRVA()) : 0;
+  int64_t disp = static_cast<int64_t>(impSymbol->getRVA()) - tocRVA;
+  if (!isInt<16>(disp))
+    error("PowerPC import thunk TOC offset out of range");
+  write16le(buf, static_cast<uint16_t>(disp));
+}
+
+void PPCTocChunk::getBaserels(std::vector<Baserel> *res) {
+  for (size_t i = 0, e = entries.size(); i < e; ++i) {
+    if (isa<DefinedAbsolute>(entries[i]))
+      continue;
+    res->emplace_back(rva + i * 4, IMAGE_REL_BASED_HIGHLOW);
+  }
+}
+
+void PPCTocChunk::writeTo(uint8_t *buf) const {
+  for (size_t i = 0, e = entries.size(); i < e; ++i) {
+    uint64_t va = entries[i]->getRVA() + ctx.config.imageBase;
+    write32le(buf + i * 4, static_cast<uint32_t>(va));
+  }
+}
+
 void ImportThunkChunkARM64::writeTo(uint8_t *buf) const {
   int64_t off = impSymbol->getRVA() & 0xfff;
   memcpy(buf, importThunkARM64, sizeof(importThunkARM64));
@@ -1011,6 +1271,8 @@ uint16_t getAddr32NBRelocType(MachineTypes machine) {
     return IMAGE_REL_ARM64_ADDR32NB;
   case ARMNT:
     return IMAGE_REL_ARM_ADDR32NB;
+  case POWERPC:
+    return IMAGE_REL_PPC_ADDR32NB;
   default:
     llvm_unreachable("unsupported image machine");
   }
@@ -1146,8 +1408,11 @@ void PseudoRelocTableChunk::writeTo(uint8_t *buf) const {
 // bytes for one .reloc entry is close to 2 bytes on average.
 BaserelChunk::BaserelChunk(uint32_t page, Baserel *begin, Baserel *end) {
   // Block header consists of 4 byte page RVA and 4 byte block size.
-  // Each entry is 2 byte. Last entry may be padding.
-  data.resize(alignTo((end - begin) * 2 + 8, 4));
+  // Each entry is 2 bytes (4 bytes for HIGHADJ). Last entry may be padding.
+  size_t numWords = 0;
+  for (Baserel *i = begin; i != end; ++i)
+    numWords += (i->type == IMAGE_REL_BASED_HIGHADJ) ? 2 : 1;
+  data.resize(alignTo(numWords * 2 + 8, 4));
   uint8_t *p = data.data();
   write32le(p, page);
   write32le(p + 4, data.size());
@@ -1155,6 +1420,10 @@ BaserelChunk::BaserelChunk(uint32_t page, Baserel *begin, Baserel *end) {
   for (Baserel *i = begin; i != end; ++i) {
     write16le(p, (i->type << 12) | (i->rva - page));
     p += 2;
+    if (i->type == IMAGE_REL_BASED_HIGHADJ) {
+      write16le(p, i->extra);
+      p += 2;
+    }
   }
 }
 

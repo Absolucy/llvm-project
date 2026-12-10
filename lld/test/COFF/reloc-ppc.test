@@ -1,0 +1,198 @@
+# RUN: yaml2obj %s -o %t.obj
+# RUN: lld-link /out:%t.sys /driver /subsystem:native /align:0x1000 /base:0x10000 /entry:main %t.obj
+# RUN: llvm-readobj --file-headers --coff-basereloc %t.sys | FileCheck %s --check-prefix=HDR
+# RUN: llvm-objdump -s %t.sys | FileCheck %s --check-prefix=DATA
+
+# HDR: Format: COFF-PowerPC
+# HDR: Machine: IMAGE_FILE_MACHINE_POWERPC (0x1F0)
+# HDR: AddressOfEntryPoint: 0x2000
+# HDR: MajorOperatingSystemVersion: 4
+# HDR: MajorSubsystemVersion: 4
+# HDR-NOT: CheckSum: 0x0
+# HDR: ExceptionTableRVA: 0x3000
+# HDR: ExceptionTableSize: 0x28
+# HDR: BaseReloc [
+# HDR:   Entry {
+# HDR:     Type: HIGHADJ
+# HDR:     Address: 0x1014
+# HDR:   }
+# HDR:   Entry {
+# HDR:     Type: LOW
+# HDR:     Address: 0x1018
+# HDR:   }
+# HDR:   Entry {
+# HDR:     Type: HIGHLOW
+# HDR:     Address: 0x2000
+# HDR:   }
+# HDR:   Entry {
+# HDR:     Type: HIGHLOW
+# HDR:     Address: 0x2004
+# HDR:   }
+# HDR:   Entry {
+# HDR:     Type: HIGHLOW
+# HDR:     Address: 0x2010
+# HDR:   }
+# HDR: ]
+
+# Verify patched instructions in .text:
+# 0x11000: lwz r9, -32768(r2)   -> 0x81228000 (le: 00802281)
+# 0x11004: bl ..localFn (+0x24) -> 0x48000025 (le: 25000048)
+# 0x11008: nop (non-glue)       -> 0x60000000 (le: 00000060)
+# 0x1100c: bl ..glueFn (+0x20)  -> 0x48000021 (le: 21000048)
+# 0x11010: lwz r2, 4(r1) (glue) -> 0x80410004 (le: 04004180)
+# 0x11014: lis r3, 1 (REFHI)    -> 0x3c600001 (le: 0100603c)
+# 0x11018: addi r3,r3,0x2008    -> 0x38632008 (le: 08206338)
+# 0x1101c: beq+ +0xc (BRTAKEN)  -> 0x41a2000c (le: 0c00a241)
+# DATA: Contents of section .text:
+# DATA-NEXT: 11000 00802281 25000048 00000060 21000048
+# DATA-NEXT: 11010 04004180 0100603c 08206338 0c00a241
+# DATA-NEXT: 11020 2000804e 00000060 2000804e 2000804e
+
+# Verify .rdata function descriptor ({..main=0x11000, .toc=0x1a010}),
+# ADDR32NB (0x1028), SECREL (0x28), and synthesized TOC slot (myData=0x12008):
+# DATA: Contents of section .rdata:
+# DATA-NEXT: 12000 00100100 10a00100 28100000 28000000
+# DATA-NEXT: 12010 08200100
+
+# Verify .pdata was sorted by BeginAddress (..main=0x11000 before ..glueFn=0x1102c):
+# DATA: Contents of section .pdata:
+# DATA-NEXT: 13000 00100100 28100100 00000000 00000000
+# DATA-NEXT: 13010 00100100 2c100100 30100100 00000000
+# DATA-NEXT: 13020 03000000 2c100100
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     00002281fdffff4b00000060f5ffff4b000000600000603c00006338e4ff82412000804e000000602000804e2000804e00000000
+    Relocations:
+      - VirtualAddress:  0x00
+        SymbolName:      myData
+        Type:            0x0008
+      - VirtualAddress:  0x04
+        SymbolName:      ..localFn
+        Type:            0x0006
+      - VirtualAddress:  0x08
+        SymbolName:      ..localFn
+        Type:            0x000d
+      - VirtualAddress:  0x0c
+        SymbolName:      ..glueFn
+        Type:            0x0006
+      - VirtualAddress:  0x10
+        SymbolName:      ..glueFn
+        Type:            0x000d
+      - VirtualAddress:  0x14
+        SymbolName:      myData
+        Type:            0x0010
+      - VirtualAddress:  0x00
+        SymbolName:      .text
+        Type:            0x0012
+      - VirtualAddress:  0x18
+        SymbolName:      myData
+        Type:            0x0011
+      - VirtualAddress:  0x1c
+        SymbolName:      ..localFn
+        Type:            0x0207
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     00000000000000000000000000000000
+    Relocations:
+      - VirtualAddress:  0x00
+        SymbolName:      ..main
+        Type:            0x0002
+      - VirtualAddress:  0x04
+        SymbolName:      .toc
+        Type:            0x0002
+      - VirtualAddress:  0x08
+        SymbolName:      ..localFn
+        Type:            0x000a
+      - VirtualAddress:  0x0c
+        SymbolName:      ..localFn
+        Type:            0x000b
+  - Name:            .pdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     00000000040000000000000003000000000000000000000028000000000000000000000000000000
+    Relocations:
+      - VirtualAddress:  0x80410004
+        SymbolName:      ..glueFn
+        Type:            0x000e
+      - VirtualAddress:  0x00
+        SymbolName:      ..glueFn
+        Type:            0x0002
+      - VirtualAddress:  0x04
+        SymbolName:      ..glueFn
+        Type:            0x0002
+      - VirtualAddress:  0x10
+        SymbolName:      ..glueFn
+        Type:            0x0002
+      - VirtualAddress:  0x14
+        SymbolName:      ..main
+        Type:            0x0002
+      - VirtualAddress:  0x18
+        SymbolName:      ..main
+        Type:            0x0002
+      - VirtualAddress:  0x24
+        SymbolName:      ..main
+        Type:            0x0002
+symbols:
+  - Name:            .text
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            .rdata
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            .pdata
+    Value:           0
+    SectionNumber:   3
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            ..main
+    Value:           0x00
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            ..localFn
+    Value:           0x28
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            ..glueFn
+    Value:           0x2c
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            main
+    Value:           0x00
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            myData
+    Value:           0x08
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .toc
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

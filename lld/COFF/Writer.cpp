@@ -282,6 +282,7 @@ private:
   void sortExceptionTables();
   void sortCRTSectionChunks(std::vector<Chunk *> &chunks);
   void addSyntheticIdata();
+  void createPPCToc(bool hasIdata);
   void sortBySectionOrder(std::vector<Chunk *> &chunks,
                           function_ref<int(const SectionChunk *)> priority);
   void fixPartialSectionChars(StringRef name, uint32_t chars);
@@ -940,6 +941,14 @@ bool Writer::fixGnuImportChunks() {
 
     if (!pSec->chunks.empty())
       hasIdata = true;
+    // Ensure structured import table sections (.idata$2..$5) are at least
+    // 4-byte aligned even when legacy MSVC import libraries mark .idata$2 as
+    // 1-byte aligned; PowerPC little-endian traps on unaligned 32-bit loads.
+    if (pSec->name == ".idata$2" || pSec->name == ".idata$3" ||
+        pSec->name == ".idata$4" || pSec->name == ".idata$5") {
+      for (Chunk *c : pSec->chunks)
+        c->setAlignment(std::max(c->getAlignment(), 4u));
+    }
     llvm::stable_sort(pSec->chunks, [&](Chunk *s, Chunk *t) {
       SectionChunk *sc1 = dyn_cast<SectionChunk>(s);
       SectionChunk *sc2 = dyn_cast<SectionChunk>(t);
@@ -955,7 +964,20 @@ bool Writer::fixGnuImportChunks() {
           (sc1->file->parentName + "/" + sc1->file->getName()).str();
       std::string key2 =
           (sc2->file->parentName + "/" + sc2->file->getName()).str();
-      return key1 < key2;
+      if (key1 != key2)
+        return key1 < key2;
+      // Within an MSVC long-format import library, all members share the same
+      // archive member name (the DLL name). Order 0-sized section declaration
+      // headers first, COMDAT/relocated import entries in the middle, and
+      // non-COMDAT null terminators last.
+      auto rank = [](const SectionChunk *sc) -> int {
+        if (sc->getSize() == 0)
+          return 0;
+        if (!sc->isCOMDAT() && sc->getRelocs().empty())
+          return 2;
+        return 1;
+      };
+      return rank(sc1) < rank(sc2);
     });
   }
   return hasIdata;
@@ -987,6 +1009,46 @@ void Writer::addSyntheticIdata() {
     add(".idata$9", idata.auxIat);
   if (!idata.auxIatCopy.empty())
     add(".idata$a", idata.auxIatCopy);
+}
+
+void Writer::createPPCToc(bool hasIdata) {
+  if (ctx.config.machine != POWERPC)
+    return;
+
+  ctx.ppcTocChunk = make<PPCTocChunk>(ctx);
+
+  for (Chunk *c : ctx.driver.getChunks()) {
+    auto *sc = dyn_cast<SectionChunk>(c);
+    if (!sc || !sc->live || sc->isCodeView() || sc->isDWARF())
+      continue;
+    for (const coff_relocation &rel : sc->getRelocs()) {
+      uint16_t baseType = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+      if (baseType == IMAGE_REL_PPC_IMGLUE) {
+        if (auto *d = dyn_cast_or_null<Defined>(
+                sc->file->getSymbol(rel.SymbolTableIndex)))
+          ctx.ppcGlueRestoreInst[d] = rel.VirtualAddress;
+      } else if ((baseType == IMAGE_REL_PPC_TOCREL16 ||
+                  baseType == IMAGE_REL_PPC_TOCREL14) &&
+                 !(rel.Type & IMAGE_REL_PPC_TOCDEFN)) {
+        if (auto *d = dyn_cast_or_null<Defined>(
+                sc->file->getSymbol(rel.SymbolTableIndex)))
+          ctx.ppcTocChunk->addEntry(d);
+      }
+    }
+  }
+
+  // Place the synthesized TOC immediately before .idata$5 (the IAT) when
+  // imports exist so both synthesized TOC entries and IAT slots referenced via
+  // IMAGE_REL_PPC_TOCDEFN are within [-32768, +32767] of .toc (+0x8000 bias).
+  uint32_t rdata = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
+  PartialSection *tocSec =
+      createPartialSection(hasIdata ? ".idata$4~" : ".rdata", rdata);
+  tocSec->chunks.push_back(ctx.ppcTocChunk);
+
+  if (Symbol *tocSym = ctx.symtab.find(".toc")) {
+    replaceSymbol<DefinedSynthetic>(tocSym, ".toc", ctx.ppcTocChunk, 0x8000);
+    ctx.ppcTocSym = cast<Defined>(tocSym);
+  }
 }
 
 void Writer::appendECImportTables() {
@@ -1177,6 +1239,8 @@ void Writer::createSections() {
 
   if (hasIdata)
     addSyntheticIdata();
+
+  createPPCToc(hasIdata);
 
   sortSections();
 
@@ -1818,6 +1882,31 @@ void Writer::assignAddresses() {
         ctx.dynamicRelocs->finalize();
         relocSec->addChunk(ctx.dynamicRelocs);
       }
+    }
+    // On PowerPC, .pdata entries contain 32-bit VAs with base relocations.
+    // Sort .pdata chunks by their first function's BeginAddress RVA before
+    // assigning RVAs so base relocation offsets collected in .reloc already
+    // match the sorted .pdata layout.
+    if (ctx.config.machine == POWERPC && sec == pdataSec &&
+        !sec->chunks.empty()) {
+      auto getBeginRVA = [](const Chunk *c) -> uint64_t {
+        if (auto *sc = dyn_cast<SectionChunk>(c)) {
+          for (const coff_relocation &rel : sc->getRelocs()) {
+            if ((rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_ADDR32 &&
+                rel.VirtualAddress == 0) {
+              if (auto *d = dyn_cast_or_null<Defined>(
+                      sc->file->getSymbol(rel.SymbolTableIndex)))
+                return d->getRVA();
+            }
+          }
+        }
+        return UINT64_MAX;
+      };
+      llvm::stable_sort(sec->chunks, [&](const Chunk *a, const Chunk *b) {
+        return getBeginRVA(a) < getBeginRVA(b);
+      });
+      pdata.first = sec->chunks.front();
+      pdata.last = sec->chunks.back();
     }
     uint64_t rawSize = 0, virtualSize = 0;
     sec->header.VirtualAddress = rva;
@@ -2820,6 +2909,9 @@ void Writer::sortExceptionTables() {
   struct EntryArm {
     ulittle32_t begin, unwind;
   };
+  struct EntryPPC {
+    ulittle32_t begin, end, handler, handlerData, prologEnd;
+  };
 
   switch (ctx.config.machine) {
   case AMD64:
@@ -2832,6 +2924,9 @@ void Writer::sortExceptionTables() {
   case ARMNT:
   case ARM64:
     sortExceptionTable<EntryArm>(pdata);
+    break;
+  case POWERPC:
+    sortExceptionTable<EntryPPC>(pdata);
     break;
   default:
     if (pdata.first)

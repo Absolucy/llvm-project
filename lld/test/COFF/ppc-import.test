@@ -1,0 +1,91 @@
+# RUN: split-file %s %t.dir
+# RUN: llvm-dlltool -m ppc -d %t.dir/imp.def -l %t.dir/imp.lib
+# RUN: yaml2obj %t.dir/main.yaml -o %t.dir/main.obj
+# RUN: lld-link /out:%t.dir/main.exe /machine:ppc /subsystem:console /entry:main /base:0x400000 %t.dir/main.obj %t.dir/imp.lib
+# RUN: llvm-readobj --file-headers --coff-imports %t.dir/main.exe | FileCheck %s --check-prefix=IMP
+# RUN: llvm-objdump -s %t.dir/main.exe | FileCheck %s --check-prefix=CODE
+
+# IMP: Machine: IMAGE_FILE_MACHINE_POWERPC (0x1F0)
+# IMP: Import {
+# IMP:   Name: helper.dll
+# IMP:   Symbol: ..extFn (0)
+# IMP: }
+
+# Verify bl to synthesized ImportThunkChunkPPC (+0x0c) and IFGLUE patched nop -> lwz r2, 4(r1) (0x80410004),
+# followed by the 6-instruction PPC import glue thunk loading __imp_..extFn at -32768(r2) (0x81628000):
+# CODE: Contents of section .text:
+# CODE-NEXT: 401000 0d000048 04004180 2000804e 00806281
+# CODE-NEXT: 401010 00008b81 04004190 a603897d 04004b80
+# CODE-NEXT: 401020 2004804e
+
+#--- imp.def
+LIBRARY helper.dll
+EXPORTS
+  ..extFn
+
+#--- main.yaml
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_POWERPC
+  Characteristics: []
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     01000048000000602000804e
+    Relocations:
+      - VirtualAddress:  0x00
+        SymbolName:      ..extFn
+        Type:            0x0006
+      - VirtualAddress:  0x04
+        SymbolName:      ..extFn
+        Type:            0x000d
+  - Name:            .rdata
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     0000000000000000
+    Relocations:
+      - VirtualAddress:  0x00
+        SymbolName:      ..main
+        Type:            0x0002
+      - VirtualAddress:  0x04
+        SymbolName:      .toc
+        Type:            0x0002
+symbols:
+  - Name:            .text
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            .rdata
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_STATIC
+  - Name:            ..main
+    Value:           0
+    SectionNumber:   1
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            main
+    Value:           0
+    SectionNumber:   2
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            ..extFn
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            .toc
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+...

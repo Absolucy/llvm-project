@@ -127,6 +127,12 @@ public:
   Configuration config;
 
   DynamicRelocsChunk *dynamicRelocs = nullptr;
+
+  // PowerPC TOC table, .toc synthetic symbol, and glue restore instructions
+  // recorded from IMAGE_REL_PPC_IMGLUE relocations.
+  PPCTocChunk *ppcTocChunk = nullptr;
+  Defined *ppcTocSym = nullptr;
+  llvm::DenseMap<Defined *, uint32_t> ppcGlueRestoreInst;
 };
 
 } // namespace lld::coff
