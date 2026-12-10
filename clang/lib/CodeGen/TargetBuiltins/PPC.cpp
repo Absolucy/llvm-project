@@ -1549,6 +1549,19 @@ Value *CodeGenFunction::EmitPPCBuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ppc_amo_stwat),
                               {Op0, Op1, Op2});
   }
+  case PPC::BI__gregister_get: {
+    Expr::EvalResult Result;
+    if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
+      llvm_unreachable("Sema ensures __gregister_get regnum is constant");
+    std::string Reg = "r" + std::to_string(Result.Val.getInt().getZExtValue());
+    LLVMContext &Context = CGM.getLLVMContext();
+    llvm::Metadata *Ops[] = {llvm::MDString::get(Context, Reg)};
+    llvm::Value *MD =
+        llvm::MetadataAsValue::get(Context, llvm::MDNode::get(Context, Ops));
+    llvm::Function *F =
+        CGM.getIntrinsic(Intrinsic::read_volatile_register, {Int32Ty});
+    return Builder.CreateCall(F, MD);
+  }
   case PPC::BI__builtin_amo_stdat_s: {
     Value *Op0 = EmitScalarExpr(E->getArg(0));
     Value *Op1 = EmitScalarExpr(E->getArg(1));

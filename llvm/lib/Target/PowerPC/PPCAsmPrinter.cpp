@@ -44,7 +44,9 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/StackMaps.h"
 #include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/CodeGen/WinEHFuncInfo.h"
 #include "llvm/IR/DataLayout.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Module.h"
@@ -236,6 +238,17 @@ public:
 
 /// PPCWinCOFFAsmPrinter - PowerPC assembly printer for Windows NT COFF.
 class PPCWinCOFFAsmPrinter : public PPCAsmPrinter {
+  struct WinFuncletInfo {
+    const MachineBasicBlock *MBB = nullptr;
+    MCSymbol *BeginSym = nullptr;
+    MCSymbol *PrologEndSym = nullptr;
+    MCSymbol *EndSym = nullptr;
+  };
+  MCSymbol *CurrentPrologEndSym = nullptr;
+  MCSymbol *ParentEndSym = nullptr;
+  SmallVector<WinFuncletInfo, 4> Funclets;
+  bool InFunclet = false;
+
 public:
   static char ID;
 
@@ -248,7 +261,10 @@ public:
   }
 
   void emitFunctionEntryLabel() override;
+  void emitBasicBlockStart(const MachineBasicBlock &MBB) override;
+  void emitInstruction(const MachineInstr *MI) override;
   void emitFunctionBodyEnd() override;
+  void emitGlobalAlias(const Module &M, const GlobalAlias &GA) override;
 };
 
 class PPCAIXAsmPrinter : public PPCAsmPrinter {
@@ -949,6 +965,28 @@ void PPCAsmPrinter::emitInstruction(const MachineInstr *MI) {
   // Lower multi-instruction pseudo operations.
   switch (MI->getOpcode()) {
   default: break;
+  case PPC::WIN_PROLOG_END:
+    return;
+  case PPC::LOCAL_RECOVER_SYM: {
+    MCRegister DstReg = MI->getOperand(0).getReg();
+    const MCSymbol *Sym = MI->getOperand(1).getMCSymbol();
+    const MCExpr *SymRef = MCSymbolRefExpr::create(Sym, OutContext);
+    const MCExpr *HiExpr =
+        MCSpecifierExpr::create(SymRef, PPC::S_HA, OutContext);
+    const MCExpr *LoExpr =
+        MCSpecifierExpr::create(SymRef, PPC::S_LO, OutContext);
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(PPC::LIS).addReg(DstReg).addExpr(HiExpr));
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::ADDI)
+                                     .addReg(DstReg)
+                                     .addReg(DstReg)
+                                     .addExpr(LoExpr));
+    return;
+  }
+  case PPC::CLEANUPRET:
+  case PPC::CATCHRET:
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::BLR));
+    return;
   case TargetOpcode::PATCHABLE_FUNCTION_ENTER: {
     assert(!Subtarget->isAIXABI() &&
            "AIX does not support patchable function entry!");
@@ -3701,6 +3739,11 @@ INITIALIZE_PASS(PPCAIXAsmPrinter, "ppc-aix-asm-printer",
                 "AIX PPC Assembly Printer", false, false)
 
 void PPCWinCOFFAsmPrinter::emitFunctionEntryLabel() {
+  CurrentPrologEndSym = nullptr;
+  ParentEndSym = nullptr;
+  Funclets.clear();
+  InFunclet = false;
+
   const Function &F = MF->getFunction();
   MCSymbol *EntrySym =
       getObjFileLowering().getFunctionEntryPointSymbol(&F, TM);
@@ -3735,30 +3778,312 @@ void PPCWinCOFFAsmPrinter::emitFunctionEntryLabel() {
   CurrentFnSymForSize = EntrySym;
 }
 
+void PPCWinCOFFAsmPrinter::emitBasicBlockStart(const MachineBasicBlock &MBB) {
+  if (MBB.isEHFuncletEntry()) {
+    MCSymbol *PrevEnd = OutContext.createTempSymbol();
+    OutStreamer->emitLabel(PrevEnd);
+    if (!InFunclet)
+      ParentEndSym = PrevEnd;
+    else
+      Funclets.back().EndSym = PrevEnd;
+
+    OutStreamer->emitValueToAlignment(Align(4));
+    InFunclet = true;
+    WinFuncletInfo Info;
+    Info.MBB = &MBB;
+    Info.BeginSym = MBB.getSymbol();
+    Funclets.push_back(Info);
+  }
+  PPCAsmPrinter::emitBasicBlockStart(MBB);
+}
+
+void PPCWinCOFFAsmPrinter::emitInstruction(const MachineInstr *MI) {
+  if (MI->getOpcode() == PPC::WIN_PROLOG_END) {
+    MCSymbol *PrologEnd = OutContext.createTempSymbol();
+    OutStreamer->emitLabel(PrologEnd);
+    if (InFunclet)
+      Funclets.back().PrologEndSym = PrologEnd;
+    else
+      CurrentPrologEndSym = PrologEnd;
+    return;
+  }
+  PPCAsmPrinter::emitInstruction(MI);
+}
+
+static bool isWinPPCNoUnwindCall(const MachineInstr &MI) {
+  if (!MI.isCall())
+    return true;
+  for (const MachineOperand &MO : MI.operands()) {
+    if (MO.isGlobal()) {
+      if (const auto *F = dyn_cast<Function>(MO.getGlobal()))
+        return F->doesNotThrow();
+    }
+  }
+  return false;
+}
+
 void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
   const Function &F = MF->getFunction();
   MCSymbol *EntrySym =
       getObjFileLowering().getFunctionEntryPointSymbol(&F, TM);
   MCSymbol *EndSym = OutContext.createTempSymbol();
   OutStreamer->emitLabel(EndSym);
+  if (InFunclet)
+    Funclets.back().EndSym = EndSym;
+  else
+    ParentEndSym = EndSym;
 
-  // Emit 20-byte Windows NT PowerPC RUNTIME_FUNCTION entry in .pdata:
-  // {BeginAddress, EndAddress, ExceptionHandler, HandlerData, PrologEndAddress}.
   MCSectionCOFF *FnSec = static_cast<MCSectionCOFF *>(MF->getSection());
+  const MCSymbol *ComdatSym = FnSec->getCOMDATSymbol();
+
+  MCSymbol *ExceptionHandlerSym = nullptr;
+  MCSymbol *HandlerDataSym = nullptr;
+
+  const Function *PerFn = nullptr;
+  EHPersonality Per = EHPersonality::Unknown;
+  if (F.hasPersonalityFn()) {
+    PerFn = dyn_cast<Function>(F.getPersonalityFn()->stripPointerCasts());
+    Per = classifyEHPersonality(PerFn);
+  }
+
+  if (Per == EHPersonality::MSVC_TableSEH && PerFn) {
+    // Emit parent frame offset assignment (-FrameSize) for llvm.eh.recoverfp,
+    // which adjusts EstablisherFrame (caller SP) to the parent's FP (r31).
+    StringRef FLinkageName = GlobalValue::dropLLVMManglingEscape(F.getName());
+    MCSymbol *ParentFrameOffsetSym =
+        OutContext.getOrCreateParentFrameOffsetSymbol(FLinkageName);
+    int64_t NegStackSize =
+        -static_cast<int64_t>(MF->getFrameInfo().getStackSize());
+    OutStreamer->emitAssignment(
+        ParentFrameOffsetSym, MCConstantExpr::create(NegStackSize, OutContext));
+
+    const WinEHFuncInfo *EHInfo = MF->getWinEHFuncInfo();
+    if (EHInfo && !EHInfo->SEHUnwindMap.empty()) {
+      struct ScopeRecord {
+        const MCSymbol *Begin = nullptr;
+        const MCSymbol *End = nullptr;
+        const MCSymbol *Handler = nullptr;
+        const MCSymbol *Target = nullptr;
+      };
+      SmallVector<ScopeRecord, 8> Records;
+      SmallMapVector<const Function *, MCSymbol *, 4> FilterTrampolines;
+      MCSymbol *CatchAllSym = nullptr;
+
+      auto FlushRange = [&](const MCSymbol *RangeStart,
+                            const MCSymbol *RangeEnd, int State) {
+        if (!RangeStart || !RangeEnd)
+          return;
+        while (State != -1) {
+          const SEHUnwindMapEntry &UME = EHInfo->SEHUnwindMap[State];
+          auto *HandlerMBB = cast<MachineBasicBlock *>(UME.Handler);
+          ScopeRecord Rec;
+          Rec.Begin = RangeStart;
+          Rec.End = RangeEnd;
+          if (UME.IsFinally) {
+            Rec.Handler = HandlerMBB->getSymbol();
+            Rec.Target = nullptr;
+          } else {
+            Rec.Target = HandlerMBB->getSymbol();
+            if (UME.Filter) {
+              auto It = FilterTrampolines.find(UME.Filter);
+              if (It == FilterTrampolines.end()) {
+                MCSymbol *Tramp = OutContext.createTempSymbol("seh_filt");
+                FilterTrampolines[UME.Filter] = Tramp;
+                Rec.Handler = Tramp;
+              } else {
+                Rec.Handler = It->second;
+              }
+            } else {
+              if (!CatchAllSym)
+                CatchAllSym = OutContext.createTempSymbol("seh_catchall");
+              Rec.Handler = CatchAllSym;
+            }
+          }
+          Records.push_back(Rec);
+          State = UME.ToState;
+        }
+      };
+
+      // Scan parent basic blocks (prior to any outlined cleanup funclets) for
+      // invoke EH_LABEL ranges.
+      MachineFunction::const_iterator Stop = std::next(MF->begin());
+      while (Stop != MF->end() && !Stop->isEHFuncletEntry())
+        ++Stop;
+
+      int CurState = -1;
+      const MCSymbol *RangeStart = nullptr;
+      const MCSymbol *CurEnd = nullptr;
+      bool VisitingInvoke = false;
+      for (auto MBBIt = MF->begin(); MBBIt != Stop; ++MBBIt) {
+        for (const MachineInstr &MI : *MBBIt) {
+          if (!VisitingInvoke && CurState != -1 && MI.isCall() &&
+              !isWinPPCNoUnwindCall(MI)) {
+            FlushRange(RangeStart, CurEnd, CurState);
+            CurState = -1;
+            RangeStart = nullptr;
+            CurEnd = nullptr;
+            continue;
+          }
+          if (!MI.isEHLabel())
+            continue;
+          MCSymbol *Label = MI.getOperand(0).getMCSymbol();
+          if (Label == CurEnd) {
+            VisitingInvoke = false;
+            continue;
+          }
+          auto MapIt = EHInfo->LabelToStateMap.find(Label);
+          if (MapIt == EHInfo->LabelToStateMap.end())
+            continue;
+          int NewState = MapIt->second.first;
+          const MCSymbol *NewEnd = MapIt->second.second;
+          VisitingInvoke = true;
+          if (NewState == CurState) {
+            CurEnd = NewEnd;
+          } else {
+            if (CurState != -1)
+              FlushRange(RangeStart, CurEnd, CurState);
+            RangeStart = Label;
+            CurEnd = NewEnd;
+            CurState = NewState;
+          }
+        }
+      }
+      if (CurState != -1)
+        FlushRange(RangeStart, CurEnd, CurState);
+
+      if (!Records.empty()) {
+        // Emit filter entry trampolines and catch-all stub in the function's
+        // code section (after EndSym). On NT 4.0 PPC, __C_ExecuteExceptionFilter
+        // passes r3 = &ExceptionPointers, r2 = r5 = EstablisherFrame, and calls
+        // HandlerAddress directly (never special-casing literal 1).
+        for (const auto &[FilterFn, TrampSym] : FilterTrampolines) {
+          MCSymbol *FilterEntrySym =
+              getObjFileLowering().getFunctionEntryPointSymbol(FilterFn, TM);
+          OutStreamer->emitValueToAlignment(Align(4));
+          OutStreamer->emitLabel(TrampSym);
+          // mr 4, 2 (pass EstablisherFrame as arg 2)
+          EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::OR)
+                                           .addReg(PPC::R4)
+                                           .addReg(PPC::R2)
+                                           .addReg(PPC::R2));
+          // lwz 2, -4(2) (reload module TOC pointer from parent frame)
+          EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::LWZ)
+                                           .addReg(PPC::R2)
+                                           .addImm(-4)
+                                           .addReg(PPC::R2));
+          // b ..filter_fn
+          EmitToStreamer(
+              *OutStreamer,
+              MCInstBuilder(PPC::B).addExpr(
+                  MCSymbolRefExpr::create(FilterEntrySym, OutContext)));
+        }
+        if (CatchAllSym) {
+          OutStreamer->emitValueToAlignment(Align(4));
+          OutStreamer->emitLabel(CatchAllSym);
+          // li 3, 1 (EXCEPTION_EXECUTE_HANDLER)
+          EmitToStreamer(*OutStreamer,
+                         MCInstBuilder(PPC::LI).addReg(PPC::R3).addImm(1));
+          // blr
+          EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::BLR));
+        }
+
+        // Emit NT 4.0 PPC SCOPE_TABLE in .rdata using 32-bit absolute VAs.
+        MCSectionCOFF *RDataSec = OutContext.getCOFFSection(
+            ".rdata",
+            COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+        if (ComdatSym)
+          RDataSec = OutContext.getAssociativeCOFFSection(RDataSec, ComdatSym);
+
+        HandlerDataSym = OutContext.createTempSymbol("seh_scope");
+        OutStreamer->pushSection();
+        OutStreamer->switchSection(RDataSec);
+        OutStreamer->emitValueToAlignment(Align(4));
+        OutStreamer->emitLabel(HandlerDataSym);
+        OutStreamer->emitInt32(Records.size());
+        for (const ScopeRecord &Rec : Records) {
+          OutStreamer->emitValue(MCSymbolRefExpr::create(Rec.Begin, OutContext),
+                                 4);
+          OutStreamer->emitValue(MCSymbolRefExpr::create(Rec.End, OutContext),
+                                 4);
+          OutStreamer->emitValue(
+              MCSymbolRefExpr::create(Rec.Handler, OutContext), 4);
+          if (Rec.Target)
+            OutStreamer->emitValue(
+                MCSymbolRefExpr::create(Rec.Target, OutContext), 4);
+          else
+            OutStreamer->emitInt32(0);
+        }
+        OutStreamer->popSection();
+
+        // ExceptionHandler points to the __C_specific_handler descriptor.
+        ExceptionHandlerSym = getSymbol(PerFn);
+      }
+    }
+  }
+
+  // Emit 20-byte Windows NT PowerPC RUNTIME_FUNCTION entries in .pdata:
+  // {BeginAddress, EndAddress, ExceptionHandler, HandlerData, PrologEndAddress}.
   MCSectionCOFF *PDataSec = OutContext.getCOFFSection(
       ".pdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
-  if (const MCSymbol *ComdatSym = FnSec->getCOMDATSymbol())
+  if (ComdatSym)
     PDataSec = OutContext.getAssociativeCOFFSection(PDataSec, ComdatSym);
+
+  auto EmitPDataEntry = [&](const MCSymbol *Begin, const MCSymbol *End,
+                            const MCSymbol *Handler, const MCSymbol *Data,
+                            const MCSymbol *PrologEnd) {
+    OutStreamer->emitValueToAlignment(Align(4));
+    OutStreamer->emitValue(MCSymbolRefExpr::create(Begin, OutContext), 4);
+    OutStreamer->emitValue(MCSymbolRefExpr::create(End, OutContext), 4);
+    if (Handler)
+      OutStreamer->emitValue(MCSymbolRefExpr::create(Handler, OutContext), 4);
+    else
+      OutStreamer->emitInt32(0);
+    if (Data)
+      OutStreamer->emitValue(MCSymbolRefExpr::create(Data, OutContext), 4);
+    else
+      OutStreamer->emitInt32(0);
+    OutStreamer->emitValue(
+        MCSymbolRefExpr::create(PrologEnd ? PrologEnd : Begin, OutContext), 4);
+  };
 
   OutStreamer->pushSection();
   OutStreamer->switchSection(PDataSec);
-  OutStreamer->emitValueToAlignment(Align(4));
-  OutStreamer->emitValue(MCSymbolRefExpr::create(EntrySym, OutContext), 4);
-  OutStreamer->emitValue(MCSymbolRefExpr::create(EndSym, OutContext), 4);
-  OutStreamer->emitInt32(0); // ExceptionHandler
-  OutStreamer->emitInt32(0); // HandlerData
-  OutStreamer->emitValue(MCSymbolRefExpr::create(EntrySym, OutContext), 4);
+  EmitPDataEntry(EntrySym, ParentEndSym, ExceptionHandlerSym, HandlerDataSym,
+                 CurrentPrologEndSym);
+  for (const WinFuncletInfo &FI : Funclets)
+    EmitPDataEntry(FI.BeginSym, FI.EndSym, nullptr, nullptr, FI.PrologEndSym);
   OutStreamer->popSection();
+}
+
+void PPCWinCOFFAsmPrinter::emitGlobalAlias(const Module &M,
+                                           const GlobalAlias &GA) {
+  PPCAsmPrinter::emitGlobalAlias(M, GA);
+  const GlobalObject *BaseObject = GA.getAliaseeObject();
+  if (!GA.getValueType()->isFunctionTy() &&
+      !isa_and_nonnull<Function>(BaseObject))
+    return;
+  const auto *AliaseeGV =
+      dyn_cast<GlobalValue>(GA.getAliasee()->stripPointerCasts());
+  if (!AliaseeGV)
+    return;
+
+  MCSymbol *AliasEntry =
+      getObjFileLowering().getFunctionEntryPointSymbol(&GA, TM);
+  MCSymbol *TargetEntry =
+      getObjFileLowering().getFunctionEntryPointSymbol(AliaseeGV, TM);
+  if (GA.hasExternalLinkage() || !MAI.getWeakRefDirective())
+    OutStreamer->emitSymbolAttribute(AliasEntry, MCSA_Global);
+  else if (GA.hasWeakLinkage() || GA.hasLinkOnceLinkage())
+    OutStreamer->emitSymbolAttribute(AliasEntry, MCSA_WeakReference);
+  OutStreamer->beginCOFFSymbolDef(AliasEntry);
+  OutStreamer->emitCOFFSymbolStorageClass(
+      GA.hasLocalLinkage() ? COFF::IMAGE_SYM_CLASS_STATIC
+                           : COFF::IMAGE_SYM_CLASS_EXTERNAL);
+  OutStreamer->emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
+                                  << COFF::SCT_COMPLEX_TYPE_SHIFT);
+  OutStreamer->endCOFFSymbolDef();
+  OutStreamer->emitAssignment(
+      AliasEntry, MCSymbolRefExpr::create(TargetEntry, OutContext));
 }
 
 char PPCWinCOFFAsmPrinter::ID = 0;

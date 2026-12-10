@@ -11200,7 +11200,40 @@ SDValue PPCTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
     // Reads the thread pointer register, used for __builtin_thread_pointer.
     if (Subtarget.isPPC64())
       return DAG.getRegister(PPC::X13, MVT::i64);
+    if (Subtarget.isWinNTABI())
+      return DAG.getRegister(PPC::R13, MVT::i32);
     return DAG.getRegister(PPC::R2, MVT::i32);
+
+  case Intrinsic::localaddress: {
+    const MachineFunction &MF = DAG.getMachineFunction();
+    const PPCFrameLowering *TFI = Subtarget.getFrameLowering();
+    Register Reg = TFI->needsFP(MF)
+                       ? (Subtarget.isPPC64() ? PPC::X31 : PPC::R31)
+                       : (Subtarget.isPPC64() ? PPC::X1 : PPC::R1);
+    return DAG.getCopyFromReg(DAG.getEntryNode(), dl, Reg,
+                              Op.getSimpleValueType());
+  }
+
+  case Intrinsic::eh_recoverfp: {
+    SDValue FnOp = Op.getOperand(1);
+    SDValue EntryFP = Op.getOperand(2);
+    GlobalAddressSDNode *GSD = dyn_cast<GlobalAddressSDNode>(FnOp);
+    const auto *Fn =
+        dyn_cast_or_null<Function>(GSD ? GSD->getGlobal() : nullptr);
+    if (!Fn)
+      report_fatal_error(
+          "llvm.eh.recoverfp must take a function as the first argument");
+    if (!Fn->hasPersonalityFn())
+      return EntryFP;
+    MachineFunction &MF = DAG.getMachineFunction();
+    MCSymbol *OffsetSym = MF.getContext().getOrCreateParentFrameOffsetSymbol(
+        GlobalValue::dropLLVMManglingEscape(Fn->getName()));
+    EVT PtrVT = EntryFP.getValueType();
+    SDValue OffsetSymVal = DAG.getMCSymbol(OffsetSym, PtrVT);
+    SDValue ParentFrameOffset =
+        DAG.getNode(ISD::LOCAL_RECOVER, dl, PtrVT, OffsetSymVal);
+    return DAG.getNode(ISD::ADD, dl, PtrVT, EntryFP, ParentFrameOffset);
+  }
 
   case Intrinsic::ppc_rldimi: {
     assert(Subtarget.isPPC64() && "rldimi is only available in 64-bit!");

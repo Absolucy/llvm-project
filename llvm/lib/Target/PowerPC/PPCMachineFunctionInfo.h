@@ -13,6 +13,7 @@
 #ifndef LLVM_LIB_TARGET_POWERPC_PPCMACHINEFUNCTIONINFO_H
 #define LLVM_LIB_TARGET_POWERPC_PPCMACHINEFUNCTIONINFO_H
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/TargetCallingConv.h"
@@ -157,6 +158,9 @@ private:
   bool AIXFuncUseTLSIEForLD = false;
   bool AIXFuncTLSModelOptInitDone = false;
 
+  /// Basic blocks belonging to Windows NT PowerPC SEH cleanup funclets.
+  SmallPtrSet<const MachineBasicBlock *, 4> WinEHFuncletMBBs;
+
 public:
   explicit PPCFunctionInfo(const Function &F, const PPCSubtarget *STI);
 
@@ -234,6 +238,13 @@ public:
   }
   void setAIXFuncUseTLSIEForLD() { AIXFuncUseTLSIEForLD = true; }
   bool isAIXFuncUseTLSIEForLD() const { return AIXFuncUseTLSIEForLD; }
+
+  void addWinEHFuncletMBB(const MachineBasicBlock *MBB) {
+    WinEHFuncletMBBs.insert(MBB);
+  }
+  bool isWinEHFuncletMBB(const MachineBasicBlock *MBB) const {
+    return WinEHFuncletMBBs.contains(MBB);
+  }
 
   int getVarArgsFrameIndex() const { return VarArgsFrameIndex; }
   void setVarArgsFrameIndex(int Index) { VarArgsFrameIndex = Index; }

@@ -267,6 +267,7 @@ PPCWinCOFFMCAsmInfo::PPCWinCOFFMCAsmInfo(const Triple &T,
   ZeroDirective = "\t.space\t";
   AssemblerDialect = 1; // New-Style mnemonics.
   InternalSymbolPrefix = ".L";
+  WinEHEncodingType = WinEH::EncodingType::Invalid;
 
   initializeAtSpecifiers(coffAtSpecifiers);
 

@@ -1277,6 +1277,9 @@ CUSTOM_BUILTIN(galois_field_mult_gcm, galois_field_mult, "VVV", false,
 CUSTOM_BUILTIN(galois_field_mult_xts, galois_field_mult, "VVV", false,
                "future-vector")
 
+// Windows NT PowerPC MSVC intrinsics
+BUILTIN(__gregister_get, "UiIUi", "nc")
+
 // FIXME: Obviously incomplete.
 
 #undef BUILTIN

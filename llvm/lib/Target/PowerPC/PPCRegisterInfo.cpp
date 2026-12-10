@@ -1657,6 +1657,14 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   // Get the instruction opcode.
   unsigned OpC = MI.getOpcode();
 
+  if (OpC == TargetOpcode::LOCAL_ESCAPE) {
+    int64_t Offset = MFI.getObjectOffset(FrameIndex);
+    if (!MF.getFunction().hasFnAttribute(Attribute::Naked))
+      Offset += MFI.getStackSize();
+    MI.getOperand(FIOperandNum).ChangeToImmediate(Offset);
+    return false;
+  }
+
   switch (OpC) {
   default:
     break;
@@ -1735,8 +1743,15 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
 
   // Replace the FrameIndex with base register with GPR1 (SP) or GPR31 (FP).
-  MI.getOperand(FIOperandNum).ChangeToRegister(
-    FrameIndex < 0 ? getBaseRegister(MF) : getFrameRegister(MF), false);
+  // On Windows NT PowerPC, prologue CSR spills must use r1 so RtlVirtualUnwind
+  // recognizes them, and SEH cleanup funclets hold the parent's FP in r31 so
+  // their own stack slots must also use r1.
+  Register BaseReg =
+      FrameIndex < 0 ? getBaseRegister(MF) : getFrameRegister(MF);
+  if (Subtarget.isWinNTABI() &&
+      (MI.getFlag(MachineInstr::FrameSetup) || FI->isWinEHFuncletMBB(&MBB)))
+    BaseReg = PPC::R1;
+  MI.getOperand(FIOperandNum).ChangeToRegister(BaseReg, false);
 
   // If the instruction is not present in ImmToIdxMap, then it has no immediate
   // form (and must be r+r).

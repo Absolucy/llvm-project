@@ -8,9 +8,13 @@
 
 #include "PPCTargetObjectFile.h"
 #include "MCTargetDesc/PPCMCAsmInfo.h"
+#include "llvm/IR/Comdat.h"
+#include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Module.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCSectionCOFF.h"
 
 using namespace llvm;
 
@@ -54,6 +58,32 @@ getDebugThreadLocalSymbol(const MCSymbol *Sym) const {
   return MCBinaryExpr::createAdd(Expr,
                                  MCConstantExpr::create(0x8000, getContext()),
                                  getContext());
+}
+
+MCSection *PPCWinCOFFTargetObjectFile::SelectSectionForGlobal(
+    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  MCSection *Sec =
+      TargetLoweringObjectFileCOFF::SelectSectionForGlobal(GO, Kind, TM);
+  auto *COFFSec = static_cast<MCSectionCOFF *>(Sec);
+  if (!COFFSec || !COFFSec->getCOMDATSymbol())
+    return Sec;
+
+  // On Windows NT PowerPC, a function's primary symbol (Foo) is its 8-byte
+  // descriptor emitted in .rdata, while its code entry point (..Foo) is
+  // emitted in .text. Use ..Foo as the COMDAT leader for function sections so
+  // associative .rdata/.pdata sections reference the .text COMDAT cleanly.
+  const GlobalValue *ComdatGV = GO;
+  if (const Comdat *C = GO->getComdat())
+    if (const GlobalValue *Named = GO->getParent()->getNamedValue(C->getName()))
+      ComdatGV = Named;
+
+  if (isa<Function>(ComdatGV) && !ComdatGV->hasPrivateLinkage()) {
+    MCSymbol *EntrySym = getFunctionEntryPointSymbol(ComdatGV, TM);
+    return getContext().getCOFFSection(
+        COFFSec->getName(), COFFSec->getCharacteristics(), EntrySym->getName(),
+        COFFSec->getSelection(), COFFSec->getUniqueID());
+  }
+  return Sec;
 }
 
 MCSymbol *PPCWinCOFFTargetObjectFile::getFunctionEntryPointSymbol(

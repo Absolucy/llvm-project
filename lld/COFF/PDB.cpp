@@ -1762,6 +1762,18 @@ static bool relocEmitsFixup(Triple::ArchType arch, uint16_t type) {
       return false;
     }
     break;
+  case Triple::ppc:
+  case Triple::ppcle:
+    switch (type) {
+    case COFF::IMAGE_REL_PPC_SECTION:
+    case COFF::IMAGE_REL_PPC_SECREL:
+    case COFF::IMAGE_REL_PPC_SECREL16:
+    case COFF::IMAGE_REL_PPC_SECRELLO:
+    case COFF::IMAGE_REL_PPC_SECRELHI:
+    case COFF::IMAGE_REL_PPC_PAIR:
+      return false;
+    }
+    break;
   default:
     llvm_unreachable("unsupported image architecture");
   }
@@ -1899,6 +1911,9 @@ static uint32_t getSecrelReloc(Triple::ArchType arch) {
     return COFF::IMAGE_REL_ARM_SECREL;
   case Triple::aarch64:
     return COFF::IMAGE_REL_ARM64_SECREL;
+  case Triple::ppc:
+  case Triple::ppcle:
+    return COFF::IMAGE_REL_PPC_SECREL;
   default:
     llvm_unreachable("unknown machine type");
   }

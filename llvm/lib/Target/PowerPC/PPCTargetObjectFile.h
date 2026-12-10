@@ -33,6 +33,9 @@ namespace llvm {
   /// 32-bit little-endian PowerPC Windows NT COFF.
   class PPCWinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
   public:
+    MCSection *SelectSectionForGlobal(const GlobalObject *GO, SectionKind Kind,
+                                      const TargetMachine &TM) const override;
+
     MCSymbol *
     getFunctionEntryPointSymbol(const GlobalValue *GV,
                                 const TargetMachine &TM) const override;

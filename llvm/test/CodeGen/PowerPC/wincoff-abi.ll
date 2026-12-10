@@ -98,7 +98,7 @@ entry:
 ; ASM-NEXT: .long .Ltmp
 ; ASM-NEXT: .long 0
 ; ASM-NEXT: .long 0
-; ASM-NEXT: .long ..TestEntry
+; ASM-NEXT: .long .Ltmp
 
 ; ASM-LABEL: ..RetLarge:
 ; ASM: stw 4, 0(3)

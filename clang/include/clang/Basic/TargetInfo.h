@@ -1700,7 +1700,7 @@ public:
     return getTriple().isOSWindows() &&
            (getTriple().isX86() ||
             getTriple().getArch() == llvm::Triple::aarch64 ||
-            getTriple().isThumb());
+            getTriple().isThumb() || getTriple().isPPC32());
   }
 
   /// Return true if {|} are normal characters in the asm string.

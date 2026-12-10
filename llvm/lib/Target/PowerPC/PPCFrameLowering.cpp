@@ -18,6 +18,7 @@
 #include "PPCSubtarget.h"
 #include "PPCTargetMachine.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -25,6 +26,7 @@
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
+#include "llvm/IR/EHPersonalities.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Target/TargetOptions.h"
 
@@ -35,8 +37,28 @@ STATISTIC(NumPESpillVSR, "Number of spills to vector in prologue");
 STATISTIC(NumPEReloadVSR, "Number of reloads from vector in epilogue");
 STATISTIC(NumPrologProbed, "Number of prologues probed");
 
-static unsigned computeReturnSaveOffset(const PPCSubtarget &STI) {
-  if (STI.isAIXABI() || STI.isWinNTABI())
+static bool needsWinSEHTOCSave(const PPCSubtarget &STI,
+                               const MachineFunction &MF) {
+  if (!STI.isWinNTABI())
+    return false;
+  const Function &F = MF.getFunction();
+  return F.hasPersonalityFn() &&
+         classifyEHPersonality(F.getPersonalityFn()) ==
+             EHPersonality::MSVC_TableSEH;
+}
+
+static bool needsWinTopSaveArea(const PPCSubtarget &STI,
+                                const MachineFunction &MF) {
+  if (!STI.isWinNTABI())
+    return false;
+  return MF.getInfo<PPCFunctionInfo>()->mustSaveLR() ||
+         needsWinSEHTOCSave(STI, MF);
+}
+
+static int64_t computeReturnSaveOffset(const PPCSubtarget &STI) {
+  if (STI.isWinNTABI())
+    return -8;
+  if (STI.isAIXABI())
     return STI.isPPC64() ? 16 : 8;
   // SVR4 ABI:
   return STI.isPPC64() ? 16 : 4;
@@ -373,6 +395,9 @@ bool PPCFrameLowering::needsFP(const MachineFunction &MF) const {
 
   return MF.disableFramePointerElim() || MFI.hasVarSizedObjects() ||
          MFI.hasStackMap() || MFI.hasPatchPoint() || MF.exposesReturnsTwice() ||
+         (Subtarget.isWinNTABI() &&
+          (MF.hasEHFunclets() || MF.hasEHScopes() ||
+           needsWinSEHTOCSave(Subtarget, MF))) ||
          (MF.getTarget().Options.GuaranteedTailCallOpt &&
           MF.getInfo<PPCFunctionInfo>()->hasFastCall());
 }
@@ -613,7 +638,11 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   const bool needsCFI =
       MF.needsFrameMoves() && !Subtarget.isAIXABI() && !Subtarget.isWinNTABI();
 
-  const bool HasFastMFLR = Subtarget.hasFastMFLR();
+  // On Windows NT PowerPC, LR is saved inside our own frame at caller_sp - 8
+  // (never at caller_sp + 8, which __C_ExecuteExceptionFilter/TerminationHandler
+  // use to save r2 without allocating a stack frame), so emit the LR store
+  // after STWU for normal frames.
+  const bool HasFastMFLR = Subtarget.hasFastMFLR() && !Subtarget.isWinNTABI();
 
   // Get processor type.
   bool isPPC64 = Subtarget.isPPC64();
@@ -622,6 +651,96 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   bool isELFv2ABI = Subtarget.isELFv2ABI();
   assert((isSVR4ABI || Subtarget.isAIXABI() || Subtarget.isWinNTABI()) &&
          "Unsupported PPC ABI.");
+
+  // Windows NT PowerPC SEH cleanup funclets have a dedicated prologue:
+  // on entry from __C_ExecuteTerminationHandler, r2 holds the parent's
+  // EstablisherFrame (parent caller SP), r3 holds AbnormalTermination (1),
+  // and r31 holds __C_ExecuteTerminationHandler's saved LR (must preserve).
+  if (Subtarget.isWinNTABI() && MBB.isEHFuncletEntry()) {
+    uint64_t FrameSize = MFI.getStackSize();
+    int64_t NegFrameSize = -static_cast<int64_t>(FrameSize);
+    bool isLargeFrame = !isInt<16>(NegFrameSize);
+    PPCFunctionInfo *FI = MF.getInfo<PPCFunctionInfo>();
+    bool MustSaveLR = FI->mustSaveLR();
+    bool HasFP = hasFP(MF);
+    int64_t LROffset = getReturnSaveOffset();
+    int64_t FPOffset = 0;
+    if (HasFP) {
+      int FPIndex = FI->getFramePointerSaveIndex();
+      assert(FPIndex && "No Frame Pointer Save Slot!");
+      FPOffset = MFI.getObjectOffset(FPIndex);
+    }
+
+    if (MustSaveLR) {
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::MFLR), PPC::R0)
+          .setMIFlag(MachineInstr::FrameSetup);
+      if (isLargeFrame) {
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
+            .addReg(PPC::R0, RegState::Kill)
+            .addImm(LROffset)
+            .addReg(PPC::R1)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+    }
+
+    if (!isLargeFrame) {
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::STWU), PPC::R1)
+          .addReg(PPC::R1)
+          .addImm(NegFrameSize)
+          .addReg(PPC::R1)
+          .setMIFlag(MachineInstr::FrameSetup);
+      if (MustSaveLR) {
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
+            .addReg(PPC::R0, RegState::Kill)
+            .addImm(FrameSize + LROffset)
+            .addReg(PPC::R1)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+      if (HasFP) {
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
+            .addReg(PPC::R31)
+            .addImm(FrameSize + FPOffset)
+            .addReg(PPC::R1)
+            .setMIFlag(MachineInstr::FrameSetup);
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::ADDI), PPC::R31)
+            .addReg(PPC::R2)
+            .addImm(NegFrameSize)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+    } else {
+      if (HasFP) {
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
+            .addReg(PPC::R31)
+            .addImm(FPOffset)
+            .addReg(PPC::R1)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+      TII.materializeImmPostRA(MBB, MBBI, dl, PPC::R12, NegFrameSize);
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::STWUX), PPC::R1)
+          .addReg(PPC::R1)
+          .addReg(PPC::R1)
+          .addReg(PPC::R12, RegState::Kill)
+          .setMIFlag(MachineInstr::FrameSetup);
+      if (HasFP) {
+        TII.materializeImmPostRA(MBB, MBBI, dl, PPC::R12, NegFrameSize);
+        BuildMI(MBB, MBBI, dl, TII.get(PPC::ADD4), PPC::R31)
+            .addReg(PPC::R2)
+            .addReg(PPC::R12, RegState::Kill)
+            .setMIFlag(MachineInstr::FrameSetup);
+      }
+    }
+
+    // Reload module TOC pointer r2 from parent's EstablisherFrame - 4 slot.
+    BuildMI(MBB, MBBI, dl, TII.get(PPC::LWZ), PPC::R2)
+        .addImm(-4)
+        .addReg(PPC::R2)
+        .setMIFlag(MachineInstr::FrameSetup);
+
+    while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup))
+      ++MBBI;
+    BuildMI(MBB, MBBI, dl, TII.get(PPC::WIN_PROLOG_END));
+    return;
+  }
 
   // Work out frame sizes.
   uint64_t FrameSize = determineFrameLayoutAndUpdate(MF);
@@ -910,6 +1029,17 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
       (HasSTUX || !isInt<16>(FrameSize + LROffset) || HasROPProtect))
     SaveLR(LROffset);
 
+  // Save the TOC register at EstablisherFrame - 4 for Windows NT PPC SEH so
+  // RtlUnwind2 (via RtlVirtualUnwind) and filter/finally funclets can recover
+  // the module TOC pointer.
+  bool SaveWinSEHTOC = needsWinSEHTOCSave(Subtarget, MF);
+  if (SaveWinSEHTOC && HasSTUX) {
+    BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
+        .addReg(TOCReg)
+        .addImm(-4)
+        .addReg(SPReg);
+  }
+
   // If FrameSize <= TLI.getStackProbeSize(MF), as POWER ABI requires backchain
   // pointer is always stored at SP, we will get a free probe due to an essential
   // STU(X) instruction.
@@ -965,6 +1095,12 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
           .addReg(SPReg)
           .addImm(NegFrameSize)
           .addReg(SPReg);
+      if (SaveWinSEHTOC) {
+        BuildMI(MBB, StackUpdateLoc, dl, TII.get(PPC::STW))
+            .addReg(TOCReg)
+            .addImm(FrameSize - 4)
+            .addReg(SPReg);
+      }
     } else {
       TII.materializeImmPostRA(MBB, MBBI, dl, ScratchReg, NegFrameSize);
       BuildMI(MBB, MBBI, dl, StoreUpdtIdxInst, SPReg)
@@ -1228,6 +1364,13 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
             .addCFIIndex(CFIIndex);
       }
     }
+  }
+  if (Subtarget.isWinNTABI()) {
+    for (auto It = MBB.begin(); It != MBBI; ++It)
+      It->setFlag(MachineInstr::FrameSetup);
+    while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup))
+      ++MBBI;
+    BuildMI(MBB, MBBI, dl, TII.get(PPC::WIN_PROLOG_END));
   }
 }
 
@@ -1627,6 +1770,10 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
   }
 
   bool IsReturnBlock = (MBBI != MBB.end() && MBBI->isReturn());
+  bool IsFuncletRet =
+      Subtarget.isWinNTABI() && MBBI != MBB.end() &&
+      (MBBI->getOpcode() == PPC::CLEANUPRET ||
+       MBBI->getOpcode() == PPC::CATCHRET);
 
   if (IsReturnBlock) {
     unsigned RetOpcode = MBBI->getOpcode();
@@ -1719,7 +1866,7 @@ void PPCFrameLowering::emitEpilogue(MachineFunction &MF,
     // enabled (=> hasFastCall()==true) the fastcc call might contain a tail
     // call which invalidates the stack pointer value in SP(0). So we use the
     // value of R31 in this case. Similar situation exists with setjmp.
-    else if (FI->hasFastCall() || MF.exposesReturnsTwice()) {
+    else if (!IsFuncletRet && (FI->hasFastCall() || MF.exposesReturnsTwice())) {
       assert(HasFP && "Expecting a valid frame pointer.");
       if (!HasRedZone)
         RBReg = FPReg;
@@ -2063,6 +2210,14 @@ void PPCFrameLowering::determineCalleeSaves(MachineFunction &MF,
   if (FI->usesPICBase())
     SavedRegs.reset(PPC::R30);
 
+  // Reserve 8 bytes at the top of the frame (caller_sp - 8 .. 0) on Windows NT
+  // PowerPC: caller_sp - 8 holds the saved LR (never clobbering caller_sp + 8,
+  // which NT's __C_ExecuteExceptionFilter/TerminationHandler use to save r2),
+  // and caller_sp - 4 holds the saved TOC pointer for SEH functions. Keeping
+  // this area 8 bytes also keeps the FPR save area below it 8-byte aligned.
+  if (needsWinTopSaveArea(Subtarget, MF))
+    MFI.CreateFixedObject(8, -8, true);
+
   // Reserve stack space to move the linkage area to in case of a tail call.
   int TCSPDelta = 0;
   if (MF.getTarget().Options.GuaranteedTailCallOpt &&
@@ -2105,6 +2260,19 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
       if (MBB.isReturnBlock() && (!MFI.getRestorePoints().contains(&MBB)))
         createTailCallBranchInstr(MBB);
     }
+  }
+
+  // Record basic blocks belonging to Windows NT PPC SEH cleanup funclets so
+  // frame index elimination addresses funclet spills via SP (r1) instead of
+  // FP (r31, which holds the parent function's frame pointer).
+  if (Subtarget.isWinNTABI() && MF.hasEHFunclets()) {
+    PPCFunctionInfo *PFI = MF.getInfo<PPCFunctionInfo>();
+    DenseMap<const MachineBasicBlock *, int> Membership =
+        getEHScopeMembership(MF);
+    int EntryScope = Membership[&MF.front()];
+    for (const auto &[MBB, Scope] : Membership)
+      if (Scope != EntryScope)
+        PFI->addWinEHFuncletMBB(MBB);
   }
 
   // Early exit if no callee saved registers are modified!
@@ -2187,6 +2355,9 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
       (TCSPDelta = PFI->getTailCallSPDelta()) < 0) {
     LowerBound = TCSPDelta;
   }
+
+  if (needsWinTopSaveArea(Subtarget, MF))
+    LowerBound -= 8;
 
   // The Floating-point register save area is right below the back chain word
   // of the previous stack frame.
@@ -2549,6 +2720,10 @@ bool PPCFrameLowering::spillCalleeSavedRegisters(
       }
     }
   }
+  if (Subtarget.isWinNTABI()) {
+    for (auto It = MBB.begin(); It != MI; ++It)
+      It->setFlag(MachineInstr::FrameSetup);
+  }
   return true;
 }
 
@@ -2777,7 +2952,8 @@ uint64_t PPCFrameLowering::getBasePointerSaveOffset() const {
 bool PPCFrameLowering::enableShrinkWrapping(const MachineFunction &MF) const {
   if (MF.getInfo<PPCFunctionInfo>()->shrinkWrapDisabled())
     return false;
-  return !MF.getSubtarget<PPCSubtarget>().is32BitELFABI();
+  const PPCSubtarget &STI = MF.getSubtarget<PPCSubtarget>();
+  return !STI.is32BitELFABI() && !STI.isWinNTABI();
 }
 
 void PPCFrameLowering::updateCalleeSaves(const MachineFunction &MF,

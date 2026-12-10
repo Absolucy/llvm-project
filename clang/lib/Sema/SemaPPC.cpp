@@ -205,6 +205,8 @@ bool SemaPPC::CheckPPCBuiltinFunctionCall(const TargetInfo &TI,
            SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
   case PPC::BI__builtin_altivec_dss:
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 3);
+  case PPC::BI__gregister_get:
+    return SemaRef.BuiltinConstantArgRange(TheCall, 0, 1, 31);
   case PPC::BI__builtin_tbegin:
   case PPC::BI__builtin_tend:
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 1);

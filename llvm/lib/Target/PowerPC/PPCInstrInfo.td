@@ -1623,6 +1623,30 @@ def SETFLM : PPCCustomInserterPseudo<(outs f8rc:$FRT), (ins f8rc:$FLM),
 let isBarrier = 1, hasSideEffects = 1, Defs = [RM] in
 def FENCE : PPCEmitTimePseudo<(outs), (ins), "#FENCE", []>;
 
+// Windows NT PowerPC SEH pseudos.
+def PPCLocalRecover : SDNode<"ISD::LOCAL_RECOVER",
+                             SDTypeProfile<1, 1, [SDTCisSameAs<0, 1>,
+                                                  SDTCisInt<1>]>>;
+
+let hasSideEffects = 1, isNotDuplicable = 1, Size = 0 in
+def WIN_PROLOG_END : PPCEmitTimePseudo<(outs), (ins), "#WIN_PROLOG_END", []>;
+
+let isReMaterializable = 1, isAsCheapAsAMove = 1, Size = 8 in
+def LOCAL_RECOVER_SYM : PPCEmitTimePseudo<(outs gprc_nor0:$rT), (ins i32imm:$sym),
+                                          "#LOCAL_RECOVER_SYM", []>;
+def : Pat<(i32 (PPCLocalRecover mcsym:$sym)), (LOCAL_RECOVER_SYM mcsym:$sym)>;
+
+let isTerminator = 1, isBarrier = 1, isReturn = 1,
+    Uses = [LR, RM], Size = 4 in {
+  def CLEANUPRET : PPCEmitTimePseudo<(outs), (ins), "#CLEANUPRET",
+                                     [(cleanupret bb)]>, Requires<[IsPPC32]>;
+  def CATCHRET : PPCEmitTimePseudo<(outs),
+                                   (ins directbrtarget:$dst, directbrtarget:$src),
+                                   "#CATCHRET",
+                                   [(catchret bb:$dst, bb:$src)]>,
+                 Requires<[IsPPC32]>;
+}
+
 let Defs = [LR] in
   def MovePCtoLR : PPCEmitTimePseudo<(outs), (ins), "#MovePCtoLR", []>,
                    PPC970_Unit_BRU;
