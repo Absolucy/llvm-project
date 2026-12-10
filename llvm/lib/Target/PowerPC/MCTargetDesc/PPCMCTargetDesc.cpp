@@ -159,6 +159,20 @@ static MCInstrInfo *createPPCMCInstrInfo() {
   return X;
 }
 
+void PPC::initLLVMToCVRegMapping(MCRegisterInfo *MRI) {
+  // CodeView PowerPC register IDs (CV_PPC_GPR0..31 = 1..32, CR0..7 = 34..41,
+  // FPR0..31 = 42..73, XER = 101, LR = 108, CTR = 109).
+  for (unsigned I = 0; I < 32; ++I) {
+    MRI->mapLLVMRegToCVReg(PPC::R0 + I, 1 + I);
+    MRI->mapLLVMRegToCVReg(PPC::F0 + I, 42 + I);
+  }
+  for (unsigned I = 0; I < 8; ++I)
+    MRI->mapLLVMRegToCVReg(PPC::CR0 + I, 34 + I);
+  MRI->mapLLVMRegToCVReg(PPC::XER, 101);
+  MRI->mapLLVMRegToCVReg(PPC::LR, 108);
+  MRI->mapLLVMRegToCVReg(PPC::CTR, 109);
+}
+
 static MCRegisterInfo *createPPCMCRegisterInfo(const Triple &TT) {
   bool isPPC64 = TT.isPPC64();
   unsigned Flavour = isPPC64 ? 0 : 1;
@@ -166,6 +180,8 @@ static MCRegisterInfo *createPPCMCRegisterInfo(const Triple &TT) {
 
   MCRegisterInfo *X = new MCRegisterInfo();
   InitPPCMCRegisterInfo(X, RA, Flavour, Flavour);
+  if (TT.isOSWindows())
+    PPC::initLLVMToCVRegMapping(X);
   return X;
 }
 

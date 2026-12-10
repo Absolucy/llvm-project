@@ -53,6 +53,8 @@ const char *stripRegisterPrefix(const char *RegName);
 MCRegister getRegNumForOperand(const MCInstrDesc &Desc, MCRegister Reg,
                                unsigned OpNo);
 
+void initLLVMToCVRegMapping(MCRegisterInfo *MRI);
+
 } // namespace PPC
 
 MCCodeEmitter *createPPCMCCodeEmitter(const MCInstrInfo &MCII,

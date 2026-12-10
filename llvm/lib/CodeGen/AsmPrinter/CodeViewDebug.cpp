@@ -1259,6 +1259,8 @@ void CodeViewDebug::emitDebugInfoForFunction(const Function *GV,
   // file:line table.
   const MCSymbol *Fn = Asm->getSymbol(GV);
   assert(Fn);
+  if (FI.Begin && &FI.Begin->getSection() != &Fn->getSection())
+    Fn = FI.Begin;
 
   // Switch to the to a comdat section, if appropriate.
   switchToDebugSectionForSymbol(Fn);

@@ -2,6 +2,7 @@
 # RUN: llvm-dlltool -m ppc -d %t.dir/imp.def -l %t.dir/imp.lib
 # RUN: yaml2obj %t.dir/main.yaml -o %t.dir/main.obj
 # RUN: lld-link /out:%t.dir/main.exe /machine:ppc /subsystem:console /entry:main /base:0x400000 %t.dir/main.obj %t.dir/imp.lib
+# RUN: lld-link /out:%t.dir/main-dbg.exe /pdb:%t.dir/main-dbg.pdb /debug /machine:ppc /subsystem:console /entry:main /base:0x400000 %t.dir/main.obj %t.dir/imp.lib
 # RUN: llvm-readobj --file-headers --coff-imports %t.dir/main.exe | FileCheck %s --check-prefix=IMP
 # RUN: llvm-objdump -s %t.dir/main.exe | FileCheck %s --check-prefix=CODE
 
