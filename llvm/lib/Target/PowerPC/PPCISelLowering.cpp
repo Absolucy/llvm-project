@@ -19705,7 +19705,10 @@ bool PPCTargetLowering::isLegalAddImmediate(int64_t Imm) const {
 bool PPCTargetLowering::allowsMisalignedMemoryAccesses(EVT VT, unsigned, Align,
                                                        MachineMemOperand::Flags,
                                                        unsigned *Fast) const {
-  if (!Subtarget.getCLOpts().unaligned)
+  // 32-bit PowerPC in swizzle little-endian mode (MSR_LE=1, used by Windows NT
+  // PowerPC) traps with an Alignment Exception on any misaligned multi-byte
+  // load or store.
+  if (Subtarget.isWinNTABI() || !Subtarget.getCLOpts().unaligned)
     return false;
 
   // PowerPC supports unaligned memory access for simple non-vector types.

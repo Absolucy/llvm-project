@@ -61,6 +61,22 @@ entry:
   ret double %res
 }
 
+; Verify misaligned multi-byte loads/stores are NOT emitted on Windows NT PPC
+; (32-bit PowerPC MSR_LE=1 traps with an Alignment Exception on unaligned
+; halfword/word accesses).
+define void @StoreUnalignedBytes(ptr %p) {
+entry:
+  %p1 = getelementptr inbounds i8, ptr %p, i32 1
+  store i8 1, ptr %p1, align 1
+  %p2 = getelementptr inbounds i8, ptr %p, i32 2
+  store i8 2, ptr %p2, align 1
+  %p3 = getelementptr inbounds i8, ptr %p, i32 3
+  store i8 3, ptr %p3, align 1
+  %p4 = getelementptr inbounds i8, ptr %p, i32 4
+  store i8 4, ptr %p4, align 1
+  ret void
+}
+
 ; ASM-LABEL: .section .rdata,"dr"
 ; ASM: TestEntry:
 ; ASM-NEXT: .long ..TestEntry
@@ -93,6 +109,15 @@ entry:
 ; ASM-LABEL: ..AddI64:
 ; ASM: addc 3, 3, 5
 ; ASM: addze 4, 6
+; ASM: blr
+
+; ASM-LABEL: ..StoreUnalignedBytes:
+; ASM-NOT: stw
+; ASM-NOT: sth
+; ASM: stb
+; ASM: stb
+; ASM: stb
+; ASM: stb
 ; ASM: blr
 
 ; OBJ: Format: COFF-PowerPC
