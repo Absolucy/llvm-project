@@ -6083,6 +6083,7 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
     const bool isPPC64 = Subtarget->isPPC64();
     const bool isELFABI = Subtarget->isSVR4ABI();
     const bool isAIXABI = Subtarget->isAIXABI();
+    const bool isWinNTABI = Subtarget->isWinNTABI();
 
     // PowerPC only support small, medium and large code model.
     const CodeModel::Model CModel = getCodeModel(*Subtarget, TM, N);
@@ -6128,9 +6129,9 @@ void PPCDAGToDAGISel::Select(SDNode *N) {
         return;
       }
 
-      assert(isAIXABI && "ELF ABI already handled");
+      assert((isAIXABI || isWinNTABI) && "ELF ABI already handled");
 
-      if (hasTocDataAttr(N->getOperand(0))) {
+      if (isAIXABI && hasTocDataAttr(N->getOperand(0))) {
         replaceWith(PPC::ADDItoc, N, MVT::i32);
         return;
       }

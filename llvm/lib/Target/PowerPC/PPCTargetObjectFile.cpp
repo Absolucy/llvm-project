@@ -56,3 +56,10 @@ getDebugThreadLocalSymbol(const MCSymbol *Sym) const {
                                  getContext());
 }
 
+MCSymbol *PPCWinCOFFTargetObjectFile::getFunctionEntryPointSymbol(
+    const GlobalValue *GV, const TargetMachine &TM) const {
+  SmallString<128> Name("..");
+  getNameWithPrefix(Name, GV, TM);
+  return getContext().getOrCreateSymbol(Name);
+}
+

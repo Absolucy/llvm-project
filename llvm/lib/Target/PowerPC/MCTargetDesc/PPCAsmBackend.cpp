@@ -70,6 +70,8 @@ static uint64_t adjustFixupValue(MCContext &Ctx, const MCFixup &Fixup,
   case FK_Data_8:
   case PPC::fixup_ppc_nofixup:
     return Value;
+  case PPC::fixup_ppc_ifglue:
+    return 0;
   case PPC::fixup_ppc_brcond14:
   case PPC::fixup_ppc_brcond14abs:
     checkBrFixup(14);
@@ -118,6 +120,7 @@ static unsigned getFixupKindNumBytes(unsigned Kind) {
   case FK_Data_8:
     return 8;
   case PPC::fixup_ppc_nofixup:
+  case PPC::fixup_ppc_ifglue:
     return 0;
   }
 }
@@ -148,6 +151,8 @@ public:
     switch ((unsigned)Kind) {
     default:
       return false;
+    case PPC::fixup_ppc_ifglue:
+      return true;
     case PPC::fixup_ppc_br24:
     case PPC::fixup_ppc_br24abs:
     case PPC::fixup_ppc_br24_notoc:
@@ -200,7 +205,9 @@ MCFixupKindInfo PPCAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"fixup_ppc_imm32", 0, 32, 0},
       {"fixup_ppc_pcrel34", 0, 34, 0},
       {"fixup_ppc_imm34", 0, 34, 0},
-      {"fixup_ppc_nofixup", 0, 0, 0}};
+      {"fixup_ppc_nofixup", 0, 0, 0},
+      {"fixup_ppc_half16dq", 0, 16, 0},
+      {"fixup_ppc_ifglue", 0, 0, 0}};
   const static MCFixupKindInfo InfosLE[PPC::NumTargetFixupKinds] = {
       // name                    offset  bits  flags
       {"fixup_ppc_br24", 2, 24, 0},
@@ -214,7 +221,9 @@ MCFixupKindInfo PPCAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
       {"fixup_ppc_imm32", 0, 32, 0},
       {"fixup_ppc_pcrel34", 0, 34, 0},
       {"fixup_ppc_imm34", 0, 34, 0},
-      {"fixup_ppc_nofixup", 0, 0, 0}};
+      {"fixup_ppc_nofixup", 0, 0, 0},
+      {"fixup_ppc_half16dq", 2, 14, 0},
+      {"fixup_ppc_ifglue", 0, 0, 0}};
   // clang-format on
 
   // Fixup kinds from .reloc directive are like R_PPC_NONE/R_PPC64_NONE. They
@@ -318,6 +327,17 @@ public:
   }
 };
 
+class WinCOFFPPCAsmBackend : public PPCAsmBackend {
+public:
+  WinCOFFPPCAsmBackend(const Target &T, const Triple &TT)
+      : PPCAsmBackend(T, TT) {}
+
+  std::unique_ptr<MCObjectTargetWriter>
+  createObjectTargetWriter() const override {
+    return createPPCWinCOFFObjectWriter();
+  }
+};
+
 } // end anonymous namespace
 
 MCAsmBackend *llvm::createPPCAsmBackend(const Target &T,
@@ -327,6 +347,8 @@ MCAsmBackend *llvm::createPPCAsmBackend(const Target &T,
   const Triple &TT = STI.getTargetTriple();
   if (TT.isOSBinFormatXCOFF())
     return new XCOFFPPCAsmBackend(T, TT);
+  if (TT.isOSBinFormatCOFF())
+    return new WinCOFFPPCAsmBackend(T, TT);
 
   return new ELFPPCAsmBackend(T, TT);
 }

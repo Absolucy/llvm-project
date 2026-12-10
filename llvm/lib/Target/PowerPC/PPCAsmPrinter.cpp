@@ -32,6 +32,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/COFF.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/CodeGen/AsmPrinter.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -54,6 +55,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstBuilder.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCSectionXCOFF.h"
 #include "llvm/MC/MCStreamer.h"
@@ -230,6 +232,23 @@ public:
   void emitFunctionBodyStart() override;
   void emitFunctionBodyEnd() override;
   void emitInstruction(const MachineInstr *MI) override;
+};
+
+/// PPCWinCOFFAsmPrinter - PowerPC assembly printer for Windows NT COFF.
+class PPCWinCOFFAsmPrinter : public PPCAsmPrinter {
+public:
+  static char ID;
+
+  explicit PPCWinCOFFAsmPrinter(TargetMachine &TM,
+                                std::unique_ptr<MCStreamer> Streamer)
+      : PPCAsmPrinter(TM, std::move(Streamer), ID) {}
+
+  StringRef getPassName() const override {
+    return "Windows COFF PPC Assembly Printer";
+  }
+
+  void emitFunctionEntryLabel() override;
+  void emitFunctionBodyEnd() override;
 };
 
 class PPCAIXAsmPrinter : public PPCAsmPrinter {
@@ -1054,6 +1073,21 @@ void PPCAsmPrinter::emitInstruction(const MachineInstr *MI) {
 
     // Map the operand to its corresponding MCSymbol.
     const MCSymbol *const MOSymbol = getMCSymbolForTOCPseudoMO(MO, *this);
+
+    // Windows NT PowerPC COFF uses linker-synthesized TOC entries via
+    // IMAGE_REL_PPC_TOCREL16 directly against the target (or __imp_) symbol.
+    if (Subtarget->isWinNTABI()) {
+      const MCSymbol *Sym = MOSymbol;
+      if (MO.isGlobal() && MO.getTargetFlags() == PPCII::MO_DLLIMPORT) {
+        SmallString<64> ImpName("__imp_");
+        ImpName += MOSymbol->getName();
+        Sym = OutContext.getOrCreateSymbol(ImpName);
+      }
+      const MCExpr *Exp = symbolWithSpecifier(Sym, PPC::S_TOC);
+      TmpInst.getOperand(1) = MCOperand::createExpr(Exp);
+      EmitToStreamer(*OutStreamer, TmpInst);
+      return;
+    }
 
     // Create a reference to the GOT entry for the symbol. The GOT entry will be
     // synthesized later.
@@ -3402,6 +3436,8 @@ createPPCAsmPrinterPass(TargetMachine &tm,
                         std::unique_ptr<MCStreamer> &&Streamer) {
   if (tm.getTargetTriple().isOSAIX())
     return new PPCAIXAsmPrinter(tm, std::move(Streamer));
+  if (tm.getTargetTriple().isOSBinFormatCOFF())
+    return new PPCWinCOFFAsmPrinter(tm, std::move(Streamer));
 
   return new PPCLinuxAsmPrinter(tm, std::move(Streamer));
 }
@@ -3663,6 +3699,72 @@ char PPCAIXAsmPrinter::ID = 0;
 
 INITIALIZE_PASS(PPCAIXAsmPrinter, "ppc-aix-asm-printer",
                 "AIX PPC Assembly Printer", false, false)
+
+void PPCWinCOFFAsmPrinter::emitFunctionEntryLabel() {
+  const Function &F = MF->getFunction();
+  MCSymbol *EntrySym =
+      getObjFileLowering().getFunctionEntryPointSymbol(&F, TM);
+
+  // Emit 8-byte Windows NT PowerPC function descriptor {..Func, .toc} in
+  // .rdata (associative with the function's COMDAT section if applicable).
+  MCSectionCOFF *FnSec = static_cast<MCSectionCOFF *>(MF->getSection());
+  MCSectionCOFF *RDataSec = OutContext.getCOFFSection(
+      ".rdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+  if (const MCSymbol *ComdatSym = FnSec->getCOMDATSymbol())
+    RDataSec = OutContext.getAssociativeCOFFSection(RDataSec, ComdatSym);
+
+  OutStreamer->pushSection();
+  OutStreamer->switchSection(RDataSec);
+  OutStreamer->emitValueToAlignment(Align(4));
+  OutStreamer->emitLabel(CurrentFnSym);
+  OutStreamer->emitValue(MCSymbolRefExpr::create(EntrySym, OutContext), 4);
+  MCSymbol *TocSym = OutContext.getOrCreateSymbol(".toc");
+  OutStreamer->emitValue(MCSymbolRefExpr::create(TocSym, OutContext), 4);
+  OutStreamer->popSection();
+
+  // Emit the code entry point symbol (..Func) in the function's code section.
+  emitLinkage(&F, EntrySym);
+  OutStreamer->beginCOFFSymbolDef(EntrySym);
+  OutStreamer->emitCOFFSymbolStorageClass(
+      F.hasLocalLinkage() ? COFF::IMAGE_SYM_CLASS_STATIC
+                          : COFF::IMAGE_SYM_CLASS_EXTERNAL);
+  OutStreamer->emitCOFFSymbolType(COFF::IMAGE_SYM_DTYPE_FUNCTION
+                                  << COFF::SCT_COMPLEX_TYPE_SHIFT);
+  OutStreamer->endCOFFSymbolDef();
+  OutStreamer->emitLabel(EntrySym);
+  CurrentFnSymForSize = EntrySym;
+}
+
+void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
+  const Function &F = MF->getFunction();
+  MCSymbol *EntrySym =
+      getObjFileLowering().getFunctionEntryPointSymbol(&F, TM);
+  MCSymbol *EndSym = OutContext.createTempSymbol();
+  OutStreamer->emitLabel(EndSym);
+
+  // Emit 20-byte Windows NT PowerPC RUNTIME_FUNCTION entry in .pdata:
+  // {BeginAddress, EndAddress, ExceptionHandler, HandlerData, PrologEndAddress}.
+  MCSectionCOFF *FnSec = static_cast<MCSectionCOFF *>(MF->getSection());
+  MCSectionCOFF *PDataSec = OutContext.getCOFFSection(
+      ".pdata", COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+  if (const MCSymbol *ComdatSym = FnSec->getCOMDATSymbol())
+    PDataSec = OutContext.getAssociativeCOFFSection(PDataSec, ComdatSym);
+
+  OutStreamer->pushSection();
+  OutStreamer->switchSection(PDataSec);
+  OutStreamer->emitValueToAlignment(Align(4));
+  OutStreamer->emitValue(MCSymbolRefExpr::create(EntrySym, OutContext), 4);
+  OutStreamer->emitValue(MCSymbolRefExpr::create(EndSym, OutContext), 4);
+  OutStreamer->emitInt32(0); // ExceptionHandler
+  OutStreamer->emitInt32(0); // HandlerData
+  OutStreamer->emitValue(MCSymbolRefExpr::create(EntrySym, OutContext), 4);
+  OutStreamer->popSection();
+}
+
+char PPCWinCOFFAsmPrinter::ID = 0;
+
+INITIALIZE_PASS(PPCWinCOFFAsmPrinter, "ppc-wincoff-asm-printer",
+                "Windows COFF PPC Assembly Printer", false, false)
 
 // Force static initialization.
 extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void

@@ -110,6 +110,17 @@ constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> XCOFFAtSpecifierDefs[] = {
 };
 constexpr auto xcoffAtSpecifiers = BUILD_ENUM_STRINGS(XCOFFAtSpecifierDefs);
 
+constexpr EnumStringDef<MCAsmInfo::AtSpecifierKind> COFFAtSpecifierDefs[] = {
+    {{"ha"}, PPC::S_HA},
+    {{"h"}, PPC::S_HI},
+    {{"l"}, PPC::S_LO},
+    {{"toc"}, PPC::S_TOC},
+    {{"toc@l"}, PPC::S_TOC_LO},
+    {{"imgrel"}, MCSymbolRefExpr::VK_COFF_IMGREL32},
+    {{"secrel32"}, PPC::S_COFF_SECREL},
+};
+constexpr auto coffAtSpecifiers = BUILD_ENUM_STRINGS(COFFAtSpecifierDefs);
+
 static std::optional<int64_t> evaluateAsInt64(uint16_t specifier,
                                               int64_t Value) {
   switch (specifier) {
@@ -233,6 +244,31 @@ PPCXCOFFMCAsmInfo::PPCXCOFFMCAsmInfo(bool Is64Bit, const Triple &T,
   UsesSetToEquateSymbol = true;
 
   initializeAtSpecifiers(xcoffAtSpecifiers);
+
+  SpecifierExprPrintFn = [](const MCAsmInfo &MAI, raw_ostream &OS,
+                            const MCSpecifierExpr &Expr) {
+    MAI.printExpr(OS, *Expr.getSubExpr());
+    OS << '@' << MAI.getSpecifierName(Expr.getSpecifier());
+  };
+  SpecifierExprEvaluateFn = evaluateAsRelocatable;
+}
+
+PPCWinCOFFMCAsmInfo::PPCWinCOFFMCAsmInfo(const Triple &T,
+                                         const MCTargetOptions &Options)
+    : MCAsmInfoMicrosoft(Options) {
+  CodePointerSize = CalleeSaveStackSlotSize = 4;
+  IsLittleEndian = T.isLittleEndian();
+  AlignmentIsInBytes = false;
+  CommentString = "#";
+  SeparatorString = ";";
+  SupportsDebugInformation = true;
+  DollarIsPC = true;
+  MinInstAlignment = 4;
+  ZeroDirective = "\t.space\t";
+  AssemblerDialect = 1; // New-Style mnemonics.
+  InternalSymbolPrefix = ".L";
+
+  initializeAtSpecifiers(coffAtSpecifiers);
 
   SpecifierExprPrintFn = [](const MCAsmInfo &MAI, raw_ostream &OS,
                             const MCSpecifierExpr &Expr) {

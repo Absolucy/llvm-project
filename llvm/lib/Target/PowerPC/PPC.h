@@ -98,6 +98,7 @@ class ModulePass;
   void initializePPCPrepareIFuncsOnAIXPass(PassRegistry &);
   void initializePPCLinuxAsmPrinterPass(PassRegistry &);
   void initializePPCAIXAsmPrinterPass(PassRegistry &);
+  void initializePPCWinCOFFAsmPrinterPass(PassRegistry &);
 
   extern char &PPCVSXFMAMutateID;
 
@@ -139,6 +140,10 @@ class ModulePass;
     /// to "FOO@plt".  This is used for calls and jumps to external functions
     /// and for PIC calls on 32-bit ELF systems.
     MO_PLT,
+
+    /// On Windows NT PowerPC COFF, indicates a dllimport symbol referenced via
+    /// its "__imp_" IAT pointer symbol.
+    MO_DLLIMPORT,
 
     /// MO_PIC_FLAG - If this bit is set, the symbol reference is relative to
     /// the function's picbase, e.g. lo16(symbol-picbase).

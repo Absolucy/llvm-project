@@ -329,8 +329,9 @@ BitVector PPCRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
 
   const PPCFunctionInfo *FuncInfo = MF.getInfo<PPCFunctionInfo>();
   bool UsesTOCBasePtr = FuncInfo->usesTOCBasePtr();
-  // The SVR4 ABI reserves r2 and r13
-  if (Subtarget.isSVR4ABI() || Subtarget.isAIXABI()) {
+  // The SVR4, AIX, and Windows NT ABIs reserve r2; SVR4 and Windows NT also
+  // reserve r13 (SDA pointer on SVR4, TEB pointer on Windows NT PowerPC).
+  if (Subtarget.isSVR4ABI() || Subtarget.isAIXABI() || Subtarget.isWinNTABI()) {
     // We only reserve r2 if we need to use the TOC pointer. If we have no
     // explicit uses of the TOC pointer (meaning we're a leaf function with
     // no constant-pool loads, etc.) and we have no potential uses inside an
@@ -339,8 +340,8 @@ BitVector PPCRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
     if (!TM.isPPC64() || UsesTOCBasePtr || MF.hasInlineAsm())
       markSuperRegs(Reserved, PPC::R2); // System-reserved register.
 
-    if (Subtarget.isSVR4ABI())
-      markSuperRegs(Reserved, PPC::R13); // Small Data Area pointer register.
+    if (Subtarget.isSVR4ABI() || Subtarget.isWinNTABI())
+      markSuperRegs(Reserved, PPC::R13); // SDA / TEB pointer register.
   }
 
   // On PPC64, r13 is the thread pointer. Never allocate this register.

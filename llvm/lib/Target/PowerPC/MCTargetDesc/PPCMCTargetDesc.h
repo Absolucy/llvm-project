@@ -29,9 +29,12 @@ class MCContext;
 class MCInstrDesc;
 class MCInstrInfo;
 class MCObjectTargetWriter;
+class MCObjectWriter;
 class MCRegisterInfo;
+class MCStreamer;
 class MCSubtargetInfo;
 class MCTargetOptions;
+class MCTargetStreamer;
 class Target;
 
 namespace PPC {
@@ -65,6 +68,16 @@ std::unique_ptr<MCObjectTargetWriter> createPPCELFObjectWriter(bool Is64Bit,
 
 /// Construct a PPC XCOFF object writer.
 std::unique_ptr<MCObjectTargetWriter> createPPCXCOFFObjectWriter(bool Is64Bit);
+
+/// Construct a PPC Windows COFF object writer.
+std::unique_ptr<MCObjectTargetWriter> createPPCWinCOFFObjectWriter();
+
+MCStreamer *createPPCWinCOFFStreamer(MCContext &C,
+                                     std::unique_ptr<MCAsmBackend> &&AB,
+                                     std::unique_ptr<MCObjectWriter> &&OW,
+                                     std::unique_ptr<MCCodeEmitter> &&CE);
+
+MCTargetStreamer *createPPCTargetWinCOFFStreamer(MCStreamer &S);
 
 /// Returns true iff Val consists of one contiguous run of 1s with any number of
 /// 0s on either side.  The 1s are allowed to wrap from LSB to MSB, so

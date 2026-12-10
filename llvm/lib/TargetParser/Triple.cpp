@@ -1012,7 +1012,6 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::nvptx:
   case Triple::pisa:
   case Triple::ppc64le:
-  case Triple::ppcle:
   case Triple::r600:
   case Triple::renderscript32:
   case Triple::renderscript64:
@@ -1036,6 +1035,7 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
     return Triple::ELF;
 
   case Triple::mipsel:
+  case Triple::ppcle:
     if (T.isOSWindows())
       return Triple::COFF;
     return Triple::ELF;
@@ -2666,7 +2666,7 @@ LongDoubleFormat Triple::getDefaultLongDoubleFormat() const {
     // PowerPC uses IBM double-double, except with SPE, musl and a handful of
     // OSes that use plain IEEE double. NetBSD only switches to IEEE double on
     // 32-bit PowerPC.
-    if (isOSAIX() || isOSFreeBSD() || isOSOpenBSD() ||
+    if (isOSAIX() || isOSWindows() || isOSFreeBSD() || isOSOpenBSD() ||
         getSubArch() == PPCSubArch_spe || isMusl() ||
         (isOSNetBSD() && isPPC32()))
       return LongDoubleFormat::IEEEdouble;

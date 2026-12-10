@@ -484,6 +484,16 @@ void PPCMCCodeEmitter::encodeInstruction(const MCInst &MI,
                                          const MCSubtargetInfo &STI) const {
   uint64_t Bits = getBinaryCodeForInstr(MI, Fixups, STI);
 
+  // On Windows NT PowerPC COFF, BL_NOP emits a NOP after bl that must carry
+  // IMAGE_REL_PPC_IFGLUE referencing the call target so the linker patches it
+  // into a TOC restore instruction when the target is an import glue thunk.
+  unsigned Opcode = MI.getOpcode();
+  if ((Opcode == PPC::BL_NOP || Opcode == PPC::BL_NOP_RM) &&
+      STI.getTargetTriple().isOSBinFormatCOFF() && MI.getNumOperands() > 0 &&
+      MI.getOperand(0).isExpr()) {
+    addFixup(Fixups, 4, MI.getOperand(0).getExpr(), PPC::fixup_ppc_ifglue);
+  }
+
   // Output the constant in big/little endian byte order.
   unsigned Size = getInstSizeInBytes(MI);
   llvm::endianness E =

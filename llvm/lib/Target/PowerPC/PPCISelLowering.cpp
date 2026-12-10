@@ -3002,7 +3002,7 @@ SDValue PPCTargetLowering::getTOCEntry(SelectionDAG &DAG, const SDLoc &dl,
                                        SDValue GA) const {
   EVT VT = Subtarget.getScalarIntVT();
   SDValue Reg = Subtarget.isPPC64() ? DAG.getRegister(PPC::X2, VT)
-                : Subtarget.isAIXABI()
+                : (Subtarget.isAIXABI() || Subtarget.isWinNTABI())
                     ? DAG.getRegister(PPC::R2, VT)
                     : DAG.getNode(PPCISD::GlobalBaseReg, dl, VT);
   SDValue Ops[] = { GA, Reg };
@@ -3018,9 +3018,9 @@ SDValue PPCTargetLowering::LowerConstantPool(SDValue Op,
   ConstantPoolSDNode *CP = cast<ConstantPoolSDNode>(Op);
   const Constant *C = CP->getConstVal();
 
-  // 64-bit SVR4 ABI and AIX ABI code are always position-independent.
-  // The actual address of the GlobalValue is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  // 64-bit SVR4 ABI, AIX ABI, and Windows NT ABI store addresses in the TOC.
+  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI() ||
+      Subtarget.isWinNTABI()) {
     if (Subtarget.isUsingPCRelativeCalls()) {
       SDLoc DL(CP);
       EVT Ty = getPointerTy(DAG.getDataLayout());
@@ -3113,9 +3113,9 @@ SDValue PPCTargetLowering::LowerJumpTable(SDValue Op, SelectionDAG &DAG) const {
     return MatAddr;
   }
 
-  // 64-bit SVR4 ABI and AIX ABI code are always position-independent.
-  // The actual address of the GlobalValue is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  // 64-bit SVR4 ABI, AIX ABI, and Windows NT ABI store jump table base in TOC.
+  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI() ||
+      Subtarget.isWinNTABI()) {
     setUsesTOCBasePtr(DAG);
     SDValue GA = DAG.getTargetJumpTable(JT->getIndex(), PtrVT);
     return getTOCEntry(DAG, SDLoc(JT), GA);
@@ -3152,9 +3152,9 @@ SDValue PPCTargetLowering::LowerBlockAddress(SDValue Op,
     return MatAddr;
   }
 
-  // 64-bit SVR4 ABI and AIX ABI code are always position-independent.
-  // The actual BlockAddress is stored in the TOC.
-  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) {
+  // 64-bit SVR4 ABI, AIX ABI, and Windows NT ABI store BlockAddress in TOC.
+  if (Subtarget.is64BitELFABI() || Subtarget.isAIXABI() ||
+      Subtarget.isWinNTABI()) {
     setUsesTOCBasePtr(DAG);
     SDValue GA = DAG.getTargetBlockAddress(BA, PtrVT, BASDN->getOffset());
     return getTOCEntry(DAG, SDLoc(BASDN), GA);
@@ -3506,6 +3506,26 @@ SDValue PPCTargetLowering::LowerGlobalAddress(SDValue Op,
   GlobalAddressSDNode *GSDN = cast<GlobalAddressSDNode>(Op);
   SDLoc DL(GSDN);
   const GlobalValue *GV = GSDN->getGlobal();
+
+  if (Subtarget.isWinNTABI()) {
+    setUsesTOCBasePtr(DAG);
+    unsigned TargetFlags =
+        GV->hasDLLImportStorageClass() ? PPCII::MO_DLLIMPORT : 0;
+    // Always keep offset 0 on IMAGE_REL_PPC_TOCREL16 so the linker synthesizes
+    // a TOC slot for the symbol itself and add any constant offset afterward.
+    SDValue GA = DAG.getTargetGlobalAddress(GV, DL, PtrVT, 0, TargetFlags);
+    SDValue Res = getTOCEntry(DAG, DL, GA);
+    if (GV->hasDLLImportStorageClass())
+      Res = DAG.getLoad(PtrVT, DL, DAG.getEntryNode(), Res,
+                        MachinePointerInfo::getGOT(DAG.getMachineFunction()),
+                        Align(4),
+                        MachineMemOperand::MODereferenceable |
+                            MachineMemOperand::MOInvariant);
+    if (int64_t Offset = GSDN->getOffset())
+      Res = DAG.getNode(ISD::ADD, DL, PtrVT, Res,
+                        DAG.getConstant(Offset, DL, PtrVT));
+    return Res;
+  }
 
   // 64-bit SVR4 ABI & AIX ABI code is always position-independent.
   // The actual address of the GlobalValue is stored in the TOC.
@@ -3919,7 +3939,7 @@ SDValue PPCTargetLowering::LowerVASTART(SDValue Op, SelectionDAG &DAG) const {
 
   SDLoc dl(Op);
 
-  if (Subtarget.isPPC64() || Subtarget.isAIXABI()) {
+  if (Subtarget.isPPC64() || Subtarget.isAIXABI() || Subtarget.isWinNTABI()) {
     // vastart just stores the address of the VarArgsFrameIndex slot into the
     // memory location argument.
     SDValue FR = DAG.getFrameIndex(FuncInfo->getVarArgsFrameIndex(), PtrVT);
@@ -4132,7 +4152,7 @@ SDValue PPCTargetLowering::LowerFormalArguments(
     SDValue Chain, CallingConv::ID CallConv, bool isVarArg,
     const SmallVectorImpl<ISD::InputArg> &Ins, const SDLoc &dl,
     SelectionDAG &DAG, SmallVectorImpl<SDValue> &InVals) const {
-  if (Subtarget.isAIXABI())
+  if (Subtarget.isAIXABI() || Subtarget.isWinNTABI())
     return LowerFormalArguments_AIX(Chain, CallConv, isVarArg, Ins, dl, DAG,
                                     InVals);
   if (Subtarget.is64BitELFABI())
@@ -4814,6 +4834,15 @@ static bool callsShareTOCBase(const Function *Caller,
   if (!CalleeGV)
     return false;
 
+  // On Windows NT PowerPC, definitions in the current module always share the
+  // PE image's single TOC base; external declarations may resolve to cross-DLL
+  // import glue thunks and therefore need BL_NOP + IMAGE_REL_PPC_IFGLUE.
+  const PPCSubtarget *STICallerWin = &TM.getSubtarget<PPCSubtarget>(*Caller);
+  if (STICallerWin->isWinNTABI())
+    return !CalleeGV->isDeclaration() &&
+           !CalleeGV->hasDLLImportStorageClass() &&
+           CalleeGV->isStrongDefinitionForLinker();
+
   // If the callee is preemptable, then the static linker will use a plt-stub
   // which saves the toc to the stack, and needs a nop after the call
   // instruction to convert to a toc-restore.
@@ -5344,9 +5373,9 @@ static bool isIndirectCall(const SDValue &Callee, SelectionDAG &DAG,
   return true;
 }
 
-// AIX and 64-bit ELF ABIs w/o PCRel require a TOC save/restore around calls.
+// AIX, Windows NT, and 64-bit ELF ABIs w/o PCRel require TOC save/restore.
 static inline bool isTOCSaveRestoreRequired(const PPCSubtarget &Subtarget) {
-  return Subtarget.isAIXABI() ||
+  return Subtarget.isAIXABI() || Subtarget.isWinNTABI() ||
          (Subtarget.is64BitELFABI() && !Subtarget.isUsingPCRelativeCalls());
 }
 
@@ -5377,7 +5406,8 @@ static unsigned getCallOpcode(PPCTargetLowering::CallFlags CFlags,
   } else if (Subtarget.isUsingPCRelativeCalls()) {
     assert(Subtarget.is64BitELFABI() && "PC Relative is only on ELF ABI.");
     RetOpc = PPCISD::CALL_NOTOC;
-  } else if (Subtarget.isAIXABI() || Subtarget.is64BitELFABI()) {
+  } else if (Subtarget.isAIXABI() || Subtarget.isWinNTABI() ||
+             Subtarget.is64BitELFABI()) {
     // The ABIs that maintain a TOC pointer accross calls need to have a nop
     // immediately following the call instruction if the caller and callee may
     // have different TOC bases. At link time if the linker determines the calls
@@ -5442,11 +5472,10 @@ static SDValue transformCallee(const SDValue &Callee, SelectionDAG &DAG,
       Subtarget.is32BitELFABI() && !isLocalCallee() &&
       Subtarget.getTargetMachine().getRelocationModel() == Reloc::PIC_;
 
-  const auto getAIXFuncEntryPointSymbolSDNode = [&](const GlobalValue *GV) {
+  const auto getFuncEntryPointSymbolSDNode = [&](const GlobalValue *GV) {
     const TargetMachine &TM = Subtarget.getTargetMachine();
     const TargetLoweringObjectFile *TLOF = TM.getObjFileLowering();
-    auto *S =
-        static_cast<MCSymbolXCOFF *>(TLOF->getFunctionEntryPointSymbol(GV, TM));
+    MCSymbol *S = TLOF->getFunctionEntryPointSymbol(GV, TM);
 
     MVT PtrVT = DAG.getTargetLoweringInfo().getPointerTy(DAG.getDataLayout());
     return DAG.getMCSymbol(S, PtrVT);
@@ -5457,8 +5486,8 @@ static SDValue transformCallee(const SDValue &Callee, SelectionDAG &DAG,
   if (isFunctionGlobalAddress(GV)) {
     const GlobalValue *GV = cast<GlobalAddressSDNode>(Callee)->getGlobal();
 
-    if (Subtarget.isAIXABI()) {
-      return getAIXFuncEntryPointSymbolSDNode(GV);
+    if (Subtarget.isAIXABI() || Subtarget.isWinNTABI()) {
+      return getFuncEntryPointSymbolSDNode(GV);
     }
     return DAG.getTargetGlobalAddress(GV, dl, Callee.getValueType(), 0,
                                       UsePlt ? PPCII::MO_PLT : 0);
@@ -5466,13 +5495,21 @@ static SDValue transformCallee(const SDValue &Callee, SelectionDAG &DAG,
 
   if (ExternalSymbolSDNode *S = dyn_cast<ExternalSymbolSDNode>(Callee)) {
     const char *SymName = S->getSymbol();
-    if (Subtarget.isAIXABI()) {
+    if (Subtarget.isAIXABI() || Subtarget.isWinNTABI()) {
       // If there exists a user-declared function whose name is the same as the
       // ExternalSymbol's, then we pick up the user-declared version.
       const Module *Mod = DAG.getMachineFunction().getFunction().getParent();
       if (const Function *F =
               dyn_cast_or_null<Function>(Mod->getNamedValue(SymName)))
-        return getAIXFuncEntryPointSymbolSDNode(F);
+        return getFuncEntryPointSymbolSDNode(F);
+
+      if (Subtarget.isWinNTABI()) {
+        auto &Context = DAG.getMachineFunction().getContext();
+        MCSymbol *EntrySym = Context.getOrCreateSymbol(Twine("..") + SymName);
+        MVT PtrVT =
+            DAG.getTargetLoweringInfo().getPointerTy(DAG.getDataLayout());
+        return DAG.getMCSymbol(EntrySym, PtrVT);
+      }
 
       // On AIX, direct function calls reference the symbol for the function's
       // entry point, which is named by prepending a "." before the function's
@@ -5588,13 +5625,16 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
       DAG.getLoad(RegVT, dl, LDChain, AddTOC,
                   MPI.getWithOffset(TOCAnchorOffset), Alignment, MMOFlags);
 
-  // One for loading the environment pointer.
-  SDValue PtrOff = DAG.getIntPtrConstant(EnvPtrOffset, dl);
-  SDValue AddPtr = DAG.getNode(ISD::ADD, dl, RegVT, Callee, PtrOff);
-  SDValue LoadEnvPtr =
-      DAG.getLoad(RegVT, dl, LDChain, AddPtr,
-                  MPI.getWithOffset(EnvPtrOffset), Alignment, MMOFlags);
-
+  // One for loading the environment pointer (not present in 8-byte WinNT
+  // PowerPC function descriptors).
+  SDValue LoadEnvPtr;
+  if (Subtarget.hasDescriptorEnvironmentPointer()) {
+    SDValue PtrOff = DAG.getIntPtrConstant(EnvPtrOffset, dl);
+    SDValue AddPtr = DAG.getNode(ISD::ADD, dl, RegVT, Callee, PtrOff);
+    LoadEnvPtr =
+        DAG.getLoad(RegVT, dl, LDChain, AddPtr,
+                    MPI.getWithOffset(EnvPtrOffset), Alignment, MMOFlags);
+  }
 
   // Then copy the newly loaded TOC anchor to the TOC pointer.
   SDValue TOCVal = DAG.getCopyToReg(Chain, dl, TOCReg, TOCPtr, Glue);
@@ -5605,7 +5645,7 @@ static void prepareDescriptorIndirectCall(SelectionDAG &DAG, SDValue &Callee,
   // place of the environment pointer.
   assert((!hasNest || !Subtarget.isAIXABI()) &&
          "Nest parameter is not supported on AIX.");
-  if (!hasNest) {
+  if (!hasNest && Subtarget.hasDescriptorEnvironmentPointer()) {
     SDValue EnvVal = DAG.getCopyToReg(Chain, dl, EnvPtrReg, LoadEnvPtr, Glue);
     Chain = EnvVal.getValue(0);
     Glue = EnvVal.getValue(1);
@@ -5677,7 +5717,7 @@ buildCallOperands(SmallVectorImpl<SDValue> &Ops,
     }
 
     // Add the register used for the environment pointer.
-    if (Subtarget.usesFunctionDescriptors() && !CFlags.HasNest)
+    if (Subtarget.hasDescriptorEnvironmentPointer() && !CFlags.HasNest)
       Ops.push_back(DAG.getRegister(Subtarget.getEnvironmentPointerRegister(),
                                     RegVT));
 
@@ -5702,7 +5742,8 @@ buildCallOperands(SmallVectorImpl<SDValue> &Ops,
   // We cannot add R2/X2 as an operand here for PATCHPOINT, because there is
   // no way to mark dependencies as implicit here.
   // We will add the R2/X2 dependency in EmitInstrWithCustomInserter.
-  if ((Subtarget.is64BitELFABI() || Subtarget.isAIXABI()) &&
+  if ((Subtarget.is64BitELFABI() || Subtarget.isAIXABI() ||
+       Subtarget.isWinNTABI()) &&
        !CFlags.IsPatchPoint && !Subtarget.isUsingPCRelativeCalls())
     Ops.push_back(DAG.getRegister(Subtarget.getTOCPointerRegister(), RegVT));
 
@@ -5730,7 +5771,7 @@ SDValue PPCTargetLowering::FinishCall(
     SmallVectorImpl<SDValue> &InVals, const CallBase *CB) const {
 
   if ((Subtarget.is64BitELFABI() && !Subtarget.isUsingPCRelativeCalls()) ||
-      Subtarget.isAIXABI())
+      Subtarget.isAIXABI() || Subtarget.isWinNTABI())
     setUsesTOCBasePtr(DAG);
 
   unsigned CallOpc =
@@ -5835,6 +5876,10 @@ bool PPCTargetLowering::isEligibleForTCO(
   if (Subtarget.useLongCalls() && !(CB && CB->isMustTailCall()))
     return false;
 
+  if (Subtarget.isWinNTABI() &&
+      (!CalleeGV || !callsShareTOCBase(CallerFunc, CalleeGV, getTargetMachine())))
+    return false;
+
   if (Subtarget.isSVR4ABI() && Subtarget.isPPC64())
     return IsEligibleForTailCallOptimization_64SVR4(
         CalleeGV, CalleeCC, CallerCC, CB, isVarArg, Outs, Ins, CallerFunc,
@@ -5895,11 +5940,17 @@ PPCTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     report_fatal_error("failed to perform tail call elimination on a call "
                        "site marked musttail");
 
-  // When long calls (i.e. indirect calls) are always used, calls are always
-  // made via function pointer. If we have a function name, first translate it
-  // into a pointer.
-  if (Subtarget.useLongCalls() && isa<GlobalAddressSDNode>(Callee) &&
-      !isTailCall)
+  bool IsWinDLLImportCall = false;
+  if (Subtarget.isWinNTABI())
+    if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
+      if (G->getGlobal()->hasDLLImportStorageClass())
+        IsWinDLLImportCall = true;
+
+  // When long calls (i.e. indirect calls) are always used, or on Windows NT
+  // PowerPC dllimport calls (loaded through __imp_<name>), translate the
+  // function name into a descriptor pointer so it goes through indirect call.
+  if ((Subtarget.useLongCalls() || IsWinDLLImportCall) &&
+      isa<GlobalAddressSDNode>(Callee) && !isTailCall)
     Callee = LowerGlobalAddress(Callee, DAG);
 
   CallFlags CFlags(
@@ -5910,7 +5961,7 @@ PPCTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
           any_of(Outs, [](ISD::OutputArg Arg) { return Arg.Flags.isNest(); }),
       CLI.NoMerge);
 
-  if (Subtarget.isAIXABI())
+  if (Subtarget.isAIXABI() || Subtarget.isWinNTABI())
     return LowerCall_AIX(Chain, Callee, CFlags, Outs, OutVals, Ins, dl, DAG,
                          InVals, CB);
 
@@ -6880,8 +6931,23 @@ static bool CC_AIX(unsigned ValNo, MVT ValVT, MVT LocVT,
     [[fallthrough]];
   case MVT::i1:
   case MVT::i32: {
-    const unsigned Offset = State.AllocateStack(PtrSize, PtrAlign);
-    // AIX integer arguments are always passed in register width.
+    Align SlotAlign = PtrAlign;
+    // Windows NT PowerPC aligns 64-bit integer arguments (split into two i32s)
+    // to 8 bytes in the parameter save area, skipping an unaligned even GPR.
+    if (Subtarget.isWinNTABI() && ArgFlags.isSplit()) {
+      SlotAlign = Align(8);
+      unsigned NextReg = State.getFirstUnallocated(GPRs);
+      while (NextReg != GPRs.size() &&
+             !isGPRShadowAligned(GPRs[NextReg], SlotAlign)) {
+        MCRegister Reg = State.AllocateReg(GPRs);
+        State.AllocateStack(PtrSize, PtrAlign);
+        assert(Reg && "Allocating register unexpectedly failed.");
+        (void)Reg;
+        NextReg = State.getFirstUnallocated(GPRs);
+      }
+    }
+    const unsigned Offset = State.AllocateStack(PtrSize, SlotAlign);
+    // AIX/WinNT integer arguments are always passed in register width.
     if (ValVT.getFixedSizeInBits() < RegVT.getFixedSizeInBits())
       LocInfo = ArgFlags.isSExt() ? CCValAssign::LocInfo::SExt
                                   : CCValAssign::LocInfo::ZExt;
@@ -6896,10 +6962,22 @@ static bool CC_AIX(unsigned ValNo, MVT ValVT, MVT LocVT,
   case MVT::f64: {
     // Parameter save area (PSA) is reserved even if the float passes in fpr.
     const unsigned StoreSize = LocVT.getStoreSize();
-    // Floats are always 4-byte aligned in the PSA on AIX.
-    // This includes f64 in 64-bit mode for ABI compatibility.
+    Align FloatAlign(4);
+    if (Subtarget.isWinNTABI() && ValVT == MVT::f64) {
+      // Windows NT PowerPC aligns 64-bit doubles to 8 bytes in the PSA.
+      FloatAlign = Align(8);
+      unsigned NextReg = State.getFirstUnallocated(GPRs);
+      while (NextReg != GPRs.size() &&
+             !isGPRShadowAligned(GPRs[NextReg], FloatAlign)) {
+        MCRegister Reg = State.AllocateReg(GPRs);
+        State.AllocateStack(PtrSize, PtrAlign);
+        assert(Reg && "Allocating register unexpectedly failed.");
+        (void)Reg;
+        NextReg = State.getFirstUnallocated(GPRs);
+      }
+    }
     const unsigned Offset =
-        State.AllocateStack(IsPPC64 ? 8 : StoreSize, Align(4));
+        State.AllocateStack(IsPPC64 ? 8 : StoreSize, FloatAlign);
     MCRegister FReg = State.AllocateReg(FPR);
     if (FReg)
       State.addLoc(CCValAssign::getReg(ValNo, ValVT, FReg, LocVT, LocInfo));
@@ -7219,8 +7297,8 @@ SDValue PPCTargetLowering::LowerFormalArguments_AIX(
       assert((ValSize <= LocSize) &&
              "Object size is larger than size of MemLoc");
       int CurArgOffset = VA.getLocMemOffset();
-      // Objects are right-justified because AIX is big-endian.
-      if (LocSize > ValSize)
+      // Objects are right-justified on big-endian AIX.
+      if (!Subtarget.isLittleEndian() && LocSize > ValSize)
         CurArgOffset += LocSize - ValSize;
       // Potential tail calls could cause overwriting of argument stack slots.
       const bool IsImmutable =
@@ -7651,12 +7729,18 @@ SDValue PPCTargetLowering::LowerCall_AIX(
         assert(PtrVT.getSimpleVT().getSizeInBits() > (Bytes * 8) &&
                "Unexpected load emitted during handling of pass-by-value "
                "argument.");
-        unsigned NumSHLBits = PtrVT.getSimpleVT().getSizeInBits() - (Bytes * 8);
-        EVT ShiftAmountTy =
-            getShiftAmountTy(Load->getValueType(0), DAG.getDataLayout());
-        SDValue SHLAmt = DAG.getConstant(NumSHLBits, dl, ShiftAmountTy);
-        SDValue ShiftedLoad =
-            DAG.getNode(ISD::SHL, dl, Load.getValueType(), Load, SHLAmt);
+        unsigned NumSHLBits =
+            Subtarget.isLittleEndian()
+                ? (Bytes - N) * 8
+                : PtrVT.getSimpleVT().getSizeInBits() - (Bytes * 8);
+        SDValue ShiftedLoad = Load;
+        if (NumSHLBits != 0) {
+          EVT ShiftAmountTy =
+              getShiftAmountTy(Load->getValueType(0), DAG.getDataLayout());
+          SDValue SHLAmt = DAG.getConstant(NumSHLBits, dl, ShiftAmountTy);
+          ShiftedLoad =
+              DAG.getNode(ISD::SHL, dl, Load.getValueType(), Load, SHLAmt);
+        }
         ResidueVal = ResidueVal ? DAG.getNode(ISD::OR, dl, PtrVT, ResidueVal,
                                               ShiftedLoad)
                                 : ShiftedLoad;
@@ -7777,18 +7861,20 @@ SDValue PPCTargetLowering::LowerCall_AIX(
       CCValAssign &GPR1 = VA;
       SDValue MSWAsI64 = DAG.getNode(ISD::SRL, dl, MVT::i64, ArgAsInt,
                                      DAG.getConstant(32, dl, MVT::i8));
-      RegsToPass.push_back(std::make_pair(
-          GPR1.getLocReg(), DAG.getZExtOrTrunc(MSWAsI64, dl, MVT::i32)));
+      SDValue HiWord = DAG.getZExtOrTrunc(MSWAsI64, dl, MVT::i32);
+      SDValue LoWord = DAG.getZExtOrTrunc(ArgAsInt, dl, MVT::i32);
+      SDValue FirstWord = Subtarget.isLittleEndian() ? LoWord : HiWord;
+      SDValue SecondWord = Subtarget.isLittleEndian() ? HiWord : LoWord;
+      RegsToPass.push_back(std::make_pair(GPR1.getLocReg(), FirstWord));
 
       if (I != E) {
         // If only 1 GPR was available, there will only be one custom GPR and
         // the argument will also pass in memory.
         CCValAssign &PeekArg = ArgLocs[I];
-        if (PeekArg.isRegLoc() && PeekArg.getValNo() == PeekArg.getValNo()) {
+        if (PeekArg.isRegLoc() && PeekArg.getValNo() == GPR1.getValNo()) {
           assert(PeekArg.needsCustom() && "A second custom GPR is expected.");
           CCValAssign &GPR2 = ArgLocs[I++];
-          RegsToPass.push_back(std::make_pair(
-              GPR2.getLocReg(), DAG.getZExtOrTrunc(ArgAsInt, dl, MVT::i32)));
+          RegsToPass.push_back(std::make_pair(GPR2.getLocReg(), SecondWord));
         }
       }
     }
@@ -19337,9 +19423,8 @@ bool PPCTargetLowering::isAccessedAsGotIndirect(SDValue GA) const {
   if (Subtarget.is32BitELFABI())
     return true;
 
-  // AIX accesses everything indirectly through the TOC, which is similar to
-  // the GOT.
-  if (Subtarget.isAIXABI())
+  // AIX and Windows NT PowerPC access globals indirectly through the TOC.
+  if (Subtarget.isAIXABI() || Subtarget.isWinNTABI())
     return true;
 
   CodeModel::Model CModel = getTargetMachine().getCodeModel();

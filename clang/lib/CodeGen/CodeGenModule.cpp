@@ -197,6 +197,8 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
   case llvm::Triple::ppcle: {
     bool IsSoftFloat =
         CodeGenOpts.FloatABI == "soft" || Target.hasFeature("spe");
+    if (Triple.isOSWindows())
+      return createWindowsPPC32TargetCodeGenInfo(CGM, IsSoftFloat);
     return createPPC32TargetCodeGenInfo(CGM, IsSoftFloat);
   }
   case llvm::Triple::ppc64:

@@ -61,6 +61,10 @@ enum Fixups {
   /// instrs like 'lxv'. Produces the same relocation as fixup_ppc_half16ds.
   fixup_ppc_half16dq,
 
+  /// Windows NT PowerPC COFF IMAGE_REL_PPC_IFGLUE marker on the NOP following
+  /// a call branch, allowing the linker to patch in a TOC restore instruction.
+  fixup_ppc_ifglue,
+
   // Marker
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind

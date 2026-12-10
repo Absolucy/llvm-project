@@ -192,6 +192,8 @@ static MCAsmInfo *createPPCMCAsmInfo(const MCRegisterInfo &MRI,
   MCAsmInfo *MAI;
   if (TheTriple.isOSBinFormatXCOFF())
     MAI = new PPCXCOFFMCAsmInfo(isPPC64, TheTriple, Options);
+  else if (TheTriple.isOSBinFormatCOFF())
+    MAI = new PPCWinCOFFMCAsmInfo(TheTriple, Options);
   else
     MAI = new PPCELFMCAsmInfo(isPPC64, TheTriple, Options);
 
@@ -439,6 +441,8 @@ createObjectTargetStreamer(MCStreamer &S, const MCSubtargetInfo &STI) {
     return new PPCTargetELFStreamer(S);
   if (TT.isOSBinFormatXCOFF())
     return new PPCTargetXCOFFStreamer(S);
+  if (TT.isOSBinFormatCOFF())
+    return createPPCTargetWinCOFFStreamer(S);
   return new PPCTargetMachOStreamer(S);
 }
 
@@ -506,6 +510,9 @@ LLVMInitializePowerPCTargetMC() {
 
     // Register the XCOFF streamer.
     TargetRegistry::RegisterXCOFFStreamer(*T, createPPCXCOFFStreamer);
+
+    // Register the COFF streamer.
+    TargetRegistry::RegisterCOFFStreamer(*T, createPPCWinCOFFStreamer);
 
     // Register the object target streamer.
     TargetRegistry::RegisterObjectTargetStreamer(*T,

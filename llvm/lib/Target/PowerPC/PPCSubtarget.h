@@ -234,10 +234,13 @@ public:
 
   bool isTargetELF() const { return getTargetTriple().isOSBinFormatELF(); }
   bool isTargetMachO() const { return getTargetTriple().isOSBinFormatMachO(); }
+  bool isTargetCOFF() const { return getTargetTriple().isOSBinFormatCOFF(); }
   bool isTargetLinux() const { return getTargetTriple().isOSLinux(); }
+  bool isTargetWindows() const { return getTargetTriple().isOSWindows(); }
 
   bool isAIXABI() const { return getTargetTriple().isOSAIX(); }
-  bool isSVR4ABI() const { return !isAIXABI(); }
+  bool isWinNTABI() const { return isTargetCOFF() && isTargetWindows(); }
+  bool isSVR4ABI() const { return !isAIXABI() && !isWinNTABI(); }
   bool isELFv2ABI() const;
 
   /// Returns true when the AIX extended Altivec ABI ("vec-extabi") is in
@@ -285,9 +288,14 @@ public:
 
   /// True if the ABI is descriptor based.
   bool usesFunctionDescriptors() const {
-    // Both 32-bit and 64-bit AIX are descriptor based. For ELF only the 64-bit
-    // v1 ABI uses descriptors.
-    return isAIXABI() || (is64BitELFABI() && !isELFv2ABI());
+    // Both 32-bit and 64-bit AIX and Windows NT PowerPC are descriptor based.
+    // For ELF only the 64-bit v1 ABI uses descriptors.
+    return isAIXABI() || isWinNTABI() || (is64BitELFABI() && !isELFv2ABI());
+  }
+
+  /// True if function descriptors carry a 3rd environment pointer word.
+  bool hasDescriptorEnvironmentPointer() const {
+    return usesFunctionDescriptors() && !isWinNTABI();
   }
 
   unsigned descriptorTOCAnchorOffset() const {
@@ -309,13 +317,13 @@ public:
   }
 
   MCRegister getTOCPointerRegister() const {
-    assert((is64BitELFABI() || isAIXABI()) &&
+    assert((is64BitELFABI() || isAIXABI() || isWinNTABI()) &&
            "Should only be called when the target is a TOC based ABI.");
     return IsPPC64 ? PPC::X2 : PPC::R2;
   }
 
   MCRegister getThreadPointerRegister() const {
-    assert((is64BitELFABI() || isAIXABI()) &&
+    assert((is64BitELFABI() || isAIXABI() || isWinNTABI()) &&
            "Should only be called for targets with a thread pointer register.");
     return IsPPC64 ? PPC::X13 : PPC::R13;
   }

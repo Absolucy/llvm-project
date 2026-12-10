@@ -935,3 +935,67 @@ bool PPCTargetInfo::validateCpuIs(StringRef CPUName) const {
   return Triple.isOSLinux() ? (SupportMethod.first != BUILTIN_PPC_UNSUPPORTED)
                             : (SupportMethod.second != BUILTIN_PPC_UNSUPPORTED);
 }
+
+WindowsPPC32TargetInfo::WindowsPPC32TargetInfo(const llvm::Triple &Triple,
+                                               const TargetOptions &Opts)
+    : WindowsTargetInfo<PPC32TargetInfo>(Triple, Opts) {}
+
+void WindowsPPC32TargetInfo::getVisualStudioDefines(
+    const LangOptions &Opts, MacroBuilder &Builder) const {
+  StringRef TargetCPU = getTargetOpts().CPU;
+  StringRef ArchDef = "604";
+  if (TargetCPU == "601")
+    ArchDef = "601";
+  else if (TargetCPU == "603" || TargetCPU == "603e" || TargetCPU == "603ev")
+    ArchDef = "603";
+  Builder.defineMacro("_M_PPC", ArchDef);
+}
+
+TargetInfo::BuiltinVaListKind
+WindowsPPC32TargetInfo::getBuiltinVaListKind() const {
+  return TargetInfo::CharPtrBuiltinVaList;
+}
+
+TargetInfo::CallingConvCheckResult
+WindowsPPC32TargetInfo::checkCallingConvention(CallingConv CC) const {
+  switch (CC) {
+  case CC_X86StdCall:
+  case CC_X86ThisCall:
+  case CC_X86FastCall:
+  case CC_X86VectorCall:
+    return CCCR_Ignore;
+  case CC_C:
+  case CC_DeviceKernel:
+  case CC_PreserveMost:
+  case CC_PreserveAll:
+  case CC_Swift:
+  case CC_SwiftAsync:
+    return CCCR_OK;
+  default:
+    return CCCR_Warning;
+  }
+}
+
+MicrosoftPPC32TargetInfo::MicrosoftPPC32TargetInfo(const llvm::Triple &Triple,
+                                                   const TargetOptions &Opts)
+    : WindowsPPC32TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::Microsoft);
+}
+
+void MicrosoftPPC32TargetInfo::getTargetDefines(const LangOptions &Opts,
+                                                MacroBuilder &Builder) const {
+  WindowsPPC32TargetInfo::getTargetDefines(Opts, Builder);
+  WindowsPPC32TargetInfo::getVisualStudioDefines(Opts, Builder);
+}
+
+MinGWPPC32TargetInfo::MinGWPPC32TargetInfo(const llvm::Triple &Triple,
+                                           const TargetOptions &Opts)
+    : WindowsPPC32TargetInfo(Triple, Opts) {
+  TheCXXABI.set(TargetCXXABI::GenericItanium);
+}
+
+void MinGWPPC32TargetInfo::getTargetDefines(const LangOptions &Opts,
+                                            MacroBuilder &Builder) const {
+  WindowsPPC32TargetInfo::getTargetDefines(Opts, Builder);
+  Builder.defineMacro("_PPC_");
+}

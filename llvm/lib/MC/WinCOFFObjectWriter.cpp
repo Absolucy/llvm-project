@@ -808,8 +808,10 @@ void WinCOFFWriter::assignFileOffsets() {
 
       for (auto &Relocation : Sec->Relocations) {
         assert(Relocation.Symb->getIndex() != -1);
-        if (Header.Machine != COFF::IMAGE_FILE_MACHINE_R4000 ||
-            Relocation.Data.Type != COFF::IMAGE_REL_MIPS_PAIR) {
+        if ((Header.Machine != COFF::IMAGE_FILE_MACHINE_R4000 ||
+             Relocation.Data.Type != COFF::IMAGE_REL_MIPS_PAIR) &&
+            (Header.Machine != COFF::IMAGE_FILE_MACHINE_POWERPC ||
+             Relocation.Data.Type != COFF::IMAGE_REL_PPC_PAIR)) {
           Relocation.Data.SymbolTableIndex = Relocation.Symb->getIndex();
         }
       }
@@ -948,6 +950,20 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       SecRelFixedValue += Asm->getSymbolOffset(A);
     NeedsSecRelSymbol = !isUInt<12>(SecRelFixedValue);
     SecRelSymbolOffset = Asm->getSymbolOffset(A) + FixedValue;
+  } else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
+             A.isInSection()) {
+    // Non-TOCDEFN IMAGE_REL_PPC_TOCREL16/14 asks the linker to synthesize a
+    // TOC slot holding the target symbol's address, while any in-place
+    // displacement shifts the TOC slot offset rather than the target address.
+    // Ensure local/offset targets resolve to an exact symbol with zero addend.
+    uint16_t BaseType = Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK;
+    if ((BaseType == COFF::IMAGE_REL_PPC_TOCREL16 ||
+         BaseType == COFF::IMAGE_REL_PPC_TOCREL14) &&
+        !(Reloc.Data.Type & COFF::IMAGE_REL_PPC_TOCDEFN) &&
+        (UseSectionSymbol || FixedValue != 0)) {
+      NeedsSecRelSymbol = true;
+      SecRelSymbolOffset = Asm->getSymbolOffset(A) + FixedValue;
+    }
   }
 
   if (NeedsSecRelSymbol) {
@@ -1045,6 +1061,21 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
   if (Fixup.getKind() == FK_SecRel_2)
     FixedValue = 0;
 
+  uint16_t PPCPairLow = 0;
+  if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC) {
+    uint16_t BaseType = Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK;
+    if (BaseType == COFF::IMAGE_REL_PPC_REL24 ||
+        BaseType == COFF::IMAGE_REL_PPC_REL14) {
+      // PowerPC PE/COFF branch relocations store (addend - rel.VirtualAddress)
+      // in the instruction field (pcrel_offset = true).
+      FixedValue -= Reloc.Data.VirtualAddress;
+    } else if (BaseType == COFF::IMAGE_REL_PPC_REFHI ||
+               BaseType == COFF::IMAGE_REL_PPC_SECRELHI) {
+      PPCPairLow = static_cast<uint16_t>(FixedValue);
+      FixedValue = (FixedValue + 0x8000) >> 16;
+    }
+  }
+
   if (OWriter.TargetObjectWriter->recordRelocation(Fixup)) {
     Sec->Relocations.push_back(Reloc);
     if (Header.Machine == COFF::IMAGE_FILE_MACHINE_R4000 &&
@@ -1054,6 +1085,16 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       // be followed by IMAGE_REL_MIPS_PAIR
       auto RelocPair = Reloc;
       RelocPair.Data.Type = COFF::IMAGE_REL_MIPS_PAIR;
+      Sec->Relocations.push_back(RelocPair);
+    } else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_POWERPC &&
+               ((Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
+                    COFF::IMAGE_REL_PPC_REFHI ||
+                (Reloc.Data.Type & COFF::IMAGE_REL_PPC_TYPEMASK) ==
+                    COFF::IMAGE_REL_PPC_SECRELHI)) {
+      auto RelocPair = Reloc;
+      RelocPair.Data.Type = COFF::IMAGE_REL_PPC_PAIR;
+      RelocPair.Data.VirtualAddress = PPCPairLow;
+      RelocPair.Data.SymbolTableIndex = 0;
       Sec->Relocations.push_back(RelocPair);
     }
   }

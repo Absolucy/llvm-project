@@ -29,6 +29,15 @@ namespace llvm {
     const MCExpr *getDebugThreadLocalSymbol(const MCSymbol *Sym) const override;
   };
 
+  /// PPCWinCOFFTargetObjectFile - This implementation is used for
+  /// 32-bit little-endian PowerPC Windows NT COFF.
+  class PPCWinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
+  public:
+    MCSymbol *
+    getFunctionEntryPointSymbol(const GlobalValue *GV,
+                                const TargetMachine &TM) const override;
+  };
+
 }  // end namespace llvm
 
 #endif

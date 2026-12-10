@@ -190,6 +190,47 @@ public:
   void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
                            CodeGen::CodeGenModule &M) const override;
 };
+
+class WindowsPPC32ABIInfo : public AIXABIInfo {
+public:
+  WindowsPPC32ABIInfo(CodeGen::CodeGenTypes &CGT)
+      : AIXABIInfo(CGT, /*Is64Bit=*/false) {}
+
+  CharUnits getParamTypeAlignment(QualType Ty) const;
+
+  ABIArgInfo classifyArgumentType(QualType Ty) const;
+  void computeInfo(CGFunctionInfo &FI) const override {
+    if (!getCXXABI().classifyReturnType(FI))
+      FI.getReturnInfo() = classifyReturnType(FI.getReturnType());
+    for (auto &I : FI.arguments())
+      I.info = classifyArgumentType(I.type);
+  }
+
+  RValue EmitVAArg(CodeGenFunction &CGF, Address VAListAddr, QualType Ty,
+                   AggValueSlot Slot) const override;
+};
+
+class WindowsPPC32TargetCodeGenInfo : public TargetCodeGenInfo {
+public:
+  WindowsPPC32TargetCodeGenInfo(CodeGen::CodeGenTypes &CGT)
+      : TargetCodeGenInfo(std::make_unique<WindowsPPC32ABIInfo>(CGT)) {}
+
+  void getDependentLibraryOption(llvm::StringRef Lib,
+                                 llvm::SmallString<24> &Opt) const override {
+    Opt = "/DEFAULTLIB:";
+    Opt += qualifyWindowsLibrary(Lib);
+  }
+
+  void getDetectMismatchOption(llvm::StringRef Name, llvm::StringRef Value,
+                               llvm::SmallString<32> &Opt) const override {
+    Opt = "/FAILIFMISMATCH:\"" + Name.str() + "=" + Value.str() + "\"";
+  }
+
+  void setTargetAttributes(const Decl *D, llvm::GlobalValue *GV,
+                           CodeGen::CodeGenModule &M) const override {
+    addStackProbeTargetAttributes(D, GV, M);
+  }
+};
 } // namespace
 
 // Return true if the ABI requires Ty to be passed sign- or zero-
@@ -1075,6 +1116,65 @@ CodeGen::createPPC32TargetCodeGenInfo(CodeGenModule &CGM, bool SoftFloatABI) {
       CGM.getTriple(), CGM.getCodeGenOpts());
   return std::make_unique<PPC32TargetCodeGenInfo>(CGM.getTypes(), SoftFloatABI,
                                                   RetSmallStructInRegABI);
+}
+
+CharUnits WindowsPPC32ABIInfo::getParamTypeAlignment(QualType Ty) const {
+  if (const ComplexType *CTy = Ty->getAs<ComplexType>())
+    Ty = CTy->getElementType();
+
+  if (Ty->isVectorType() || isRecordWithSIMDVectorType(getContext(), Ty))
+    return CharUnits::fromQuantity(16);
+
+  CharUnits TyAlign = getContext().getTypeAlignInChars(Ty);
+  if (TyAlign >= CharUnits::fromQuantity(8))
+    return CharUnits::fromQuantity(8);
+  return CharUnits::fromQuantity(4);
+}
+
+ABIArgInfo WindowsPPC32ABIInfo::classifyArgumentType(QualType Ty) const {
+  Ty = useFirstFieldIfTransparentUnion(Ty);
+
+  if (Ty->isAnyComplexType() || Ty->isVectorType())
+    return ABIArgInfo::getDirect();
+
+  if (isAggregateTypeForABI(Ty)) {
+    if (CGCXXABI::RecordArgABI RAA = getRecordArgABI(Ty, getCXXABI()))
+      return getNaturalAlignIndirect(Ty, getDataLayout().getAllocaAddrSpace(),
+                                     RAA == CGCXXABI::RAA_DirectInMemory);
+
+    CharUnits CCAlign = getParamTypeAlignment(Ty);
+    CharUnits TyAlign = getContext().getTypeAlignInChars(Ty);
+    return ABIArgInfo::getIndirect(
+        CCAlign, /*AddrSpace=*/getDataLayout().getAllocaAddrSpace(),
+        /*ByVal=*/true, /*Realign=*/TyAlign > CCAlign);
+  }
+
+  return isPromotableTypeForABI(Ty)
+             ? ABIArgInfo::getExtend(Ty, CGT.ConvertType(Ty))
+             : ABIArgInfo::getDirect();
+}
+
+RValue WindowsPPC32ABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
+                                      QualType Ty, AggValueSlot Slot) const {
+  auto TypeInfo = getContext().getTypeInfoInChars(Ty);
+  // Windows NT PowerPC aligns arguments >= 8 bytes to 8 bytes in the parameter
+  // save area and 4 bytes otherwise (matching CRT stdarg.h _ALIGNIT).
+  if (TypeInfo.Width >= CharUnits::fromQuantity(8) ||
+      TypeInfo.Align >= CharUnits::fromQuantity(8))
+    TypeInfo.Align = CharUnits::fromQuantity(8);
+  else
+    TypeInfo.Align = CharUnits::fromQuantity(4);
+
+  return emitVoidPtrVAArg(CGF, VAListAddr, Ty, /*Indirect=*/false, TypeInfo,
+                          CharUnits::fromQuantity(4), /*AllowHigherAlign=*/true,
+                          Slot);
+}
+
+std::unique_ptr<TargetCodeGenInfo>
+CodeGen::createWindowsPPC32TargetCodeGenInfo(CodeGenModule &CGM,
+                                             bool SoftFloatABI) {
+  (void)SoftFloatABI;
+  return std::make_unique<WindowsPPC32TargetCodeGenInfo>(CGM.getTypes());
 }
 
 std::unique_ptr<TargetCodeGenInfo>

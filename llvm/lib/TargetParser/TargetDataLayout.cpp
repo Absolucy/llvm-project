@@ -217,7 +217,7 @@ static std::string computePowerDataLayout(const Triple &T, StringRef ABIName) {
   if ((T.getArch() == Triple::ppc64 &&
        (!T.isPPC64ELFv2ABI() && ABIName != "elfv2"))) {
     Ret += "-Fi64";
-  } else if (T.isOSAIX()) {
+  } else if (T.isOSAIX() || T.isOSWindows()) {
     Ret += is64Bit ? "-Fi64" : "-Fi32";
   } else {
     Ret += "-Fn32";
@@ -240,6 +240,8 @@ static std::string computePowerDataLayout(const Triple &T, StringRef ABIName) {
   if (is64Bit &&
       (T.isOSAIX() || T.isOSLinux() || T.isOSFreeBSD() || T.isOSOpenBSD()))
     Ret += "-S128-v256:256:256-v512:512:512";
+  else if (!is64Bit && T.isOSWindows())
+    Ret += "-S128";
 
   return Ret;
 }

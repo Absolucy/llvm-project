@@ -190,6 +190,9 @@ bool PPCSubtarget::useAA() const {
 bool PPCSubtarget::enableSubRegLiveness() const { return true; }
 
 bool PPCSubtarget::isGVIndirectSymbol(const GlobalValue *GV) const {
+  if (isWinNTABI())
+    return true;
+
   if (isAIXABI()) {
     if (const GlobalVariable *GVar = dyn_cast<GlobalVariable>(GV))
       // On AIX the only symbols that aren't indirect are toc-data.
