@@ -247,7 +247,12 @@ class PPCWinCOFFAsmPrinter : public PPCAsmPrinter {
   MCSymbol *CurrentPrologEndSym = nullptr;
   MCSymbol *ParentEndSym = nullptr;
   SmallVector<WinFuncletInfo, 4> Funclets;
+  DenseMap<const MachineBasicBlock *, MCSymbol *> CatchRetSyms;
+  SmallVector<std::pair<MCSymbol *, const MachineBasicBlock *>, 2>
+      PendingFuncletCatchRets;
   bool InFunclet = false;
+
+  void emitPendingFuncletCatchRets();
 
 public:
   static char ID;
@@ -3738,13 +3743,52 @@ char PPCAIXAsmPrinter::ID = 0;
 INITIALIZE_PASS(PPCAIXAsmPrinter, "ppc-aix-asm-printer",
                 "AIX PPC Assembly Printer", false, false)
 
+void PPCWinCOFFAsmPrinter::emitPendingFuncletCatchRets() {
+  for (const auto &[CRSym, TargetMBB] : PendingFuncletCatchRets) {
+    OutStreamer->emitValueToAlignment(Align(4));
+    OutStreamer->beginCOFFSymbolDef(CRSym);
+    OutStreamer->emitCOFFSymbolStorageClass(COFF::IMAGE_SYM_CLASS_STATIC);
+    OutStreamer->emitCOFFSymbolType(0);
+    OutStreamer->endCOFFSymbolDef();
+    OutStreamer->emitLabel(CRSym);
+    // On resume into a catch funclet via _JumpToContinuation, RtlVirtualUnwind
+    // restored r2 from the catch funclet's 8(sp) slot (= parent EstablisherFrame).
+    // Reload the module TOC pointer from *(parent EstablisherFrame + 8) before
+    // branching to the continuation block.
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::LWZ)
+                                     .addReg(PPC::R2)
+                                     .addImm(8)
+                                     .addReg(PPC::R2));
+    EmitToStreamer(*OutStreamer,
+                   MCInstBuilder(PPC::B).addExpr(MCSymbolRefExpr::create(
+                       TargetMBB->getSymbol(), OutContext)));
+  }
+  PendingFuncletCatchRets.clear();
+}
+
 void PPCWinCOFFAsmPrinter::emitFunctionEntryLabel() {
   CurrentPrologEndSym = nullptr;
   ParentEndSym = nullptr;
   Funclets.clear();
+  CatchRetSyms.clear();
+  PendingFuncletCatchRets.clear();
   InFunclet = false;
 
   const Function &F = MF->getFunction();
+  StringRef FLinkageName = GlobalValue::dropLLVMManglingEscape(F.getName());
+  unsigned CatchRetIdx = 0;
+  for (const MachineBasicBlock &MBB : *MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (MI.getOpcode() == PPC::LOAD_CATCHRET_ADDR) {
+        const MachineBasicBlock *TargetMBB = MI.getOperand(1).getMBB();
+        if (!CatchRetSyms.count(TargetMBB)) {
+          MCSymbol *Sym = OutContext.getOrCreateSymbol(
+              Twine("$catchret$") + FLinkageName + "$" + Twine(CatchRetIdx++));
+          CatchRetSyms[TargetMBB] = Sym;
+        }
+      }
+    }
+  }
   MCSymbol *EntrySym =
       getObjFileLowering().getFunctionEntryPointSymbol(&F, TM);
 
@@ -3780,6 +3824,8 @@ void PPCWinCOFFAsmPrinter::emitFunctionEntryLabel() {
 
 void PPCWinCOFFAsmPrinter::emitBasicBlockStart(const MachineBasicBlock &MBB) {
   if (MBB.isEHFuncletEntry()) {
+    if (InFunclet)
+      emitPendingFuncletCatchRets();
     MCSymbol *PrevEnd = OutContext.createTempSymbol();
     OutStreamer->emitLabel(PrevEnd);
     if (!InFunclet)
@@ -3795,6 +3841,17 @@ void PPCWinCOFFAsmPrinter::emitBasicBlockStart(const MachineBasicBlock &MBB) {
     Funclets.push_back(Info);
   }
   PPCAsmPrinter::emitBasicBlockStart(MBB);
+  if (MCSymbol *CRSym = CatchRetSyms.lookup(&MBB)) {
+    if (InFunclet) {
+      PendingFuncletCatchRets.push_back({CRSym, &MBB});
+    } else {
+      OutStreamer->beginCOFFSymbolDef(CRSym);
+      OutStreamer->emitCOFFSymbolStorageClass(COFF::IMAGE_SYM_CLASS_STATIC);
+      OutStreamer->emitCOFFSymbolType(0);
+      OutStreamer->endCOFFSymbolDef();
+      OutStreamer->emitLabel(CRSym);
+    }
+  }
 }
 
 void PPCWinCOFFAsmPrinter::emitInstruction(const MachineInstr *MI) {
@@ -3805,6 +3862,18 @@ void PPCWinCOFFAsmPrinter::emitInstruction(const MachineInstr *MI) {
       Funclets.back().PrologEndSym = PrologEnd;
     else
       CurrentPrologEndSym = PrologEnd;
+    return;
+  }
+  if (MI->getOpcode() == PPC::LOAD_CATCHRET_ADDR) {
+    MCRegister DstReg = MI->getOperand(0).getReg();
+    const MachineBasicBlock *TargetMBB = MI->getOperand(1).getMBB();
+    MCSymbol *CRSym = CatchRetSyms.lookup(TargetMBB);
+    assert(CRSym && "Missing catchret target symbol!");
+    const MCExpr *Exp = symbolWithSpecifier(CRSym, PPC::S_TOC);
+    EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::LWZ)
+                                     .addReg(DstReg)
+                                     .addExpr(Exp)
+                                     .addReg(PPC::R2));
     return;
   }
   PPCAsmPrinter::emitInstruction(MI);
@@ -3826,6 +3895,8 @@ void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
   const Function &F = MF->getFunction();
   MCSymbol *EntrySym =
       getObjFileLowering().getFunctionEntryPointSymbol(&F, TM);
+  if (InFunclet)
+    emitPendingFuncletCatchRets();
   MCSymbol *EndSym = OutContext.createTempSymbol();
   OutStreamer->emitLabel(EndSym);
   if (InFunclet)
@@ -3966,10 +4037,10 @@ void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
                                            .addReg(PPC::R4)
                                            .addReg(PPC::R2)
                                            .addReg(PPC::R2));
-          // lwz 2, -4(2) (reload module TOC pointer from parent frame)
+          // lwz 2, 8(2) (reload module TOC pointer from parent EstablisherFrame+8)
           EmitToStreamer(*OutStreamer, MCInstBuilder(PPC::LWZ)
                                            .addReg(PPC::R2)
-                                           .addImm(-4)
+                                           .addImm(8)
                                            .addReg(PPC::R2));
           // b ..filter_fn
           EmitToStreamer(
@@ -4019,6 +4090,195 @@ void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
         ExceptionHandlerSym = getSymbol(PerFn);
       }
     }
+  } else if (Per == EHPersonality::MSVC_CXX && PerFn) {
+    const WinEHFuncInfo *EHInfo = MF->getWinEHFuncInfo();
+    if (EHInfo &&
+        (!EHInfo->CxxUnwindMap.empty() || !EHInfo->TryBlockMap.empty())) {
+      // Build IP-to-state map covering the parent function and all catch
+      // funclets (cleanup funclets are omitted and have no handler in .pdata).
+      SmallVector<std::pair<const MCSymbol *, int>, 8> IPToStateTable;
+      for (MachineFunction::const_iterator FuncletStart = MF->begin(),
+                                           FuncletEnd = MF->begin(),
+                                           End = MF->end();
+           FuncletStart != End; FuncletStart = FuncletEnd) {
+        while (++FuncletEnd != End) {
+          if (FuncletEnd->isEHFuncletEntry())
+            break;
+        }
+        if (FuncletStart->isCleanupFuncletEntry())
+          continue;
+
+        const MCSymbol *StartLabel = nullptr;
+        int BaseState = -1;
+        if (FuncletStart == MF->begin()) {
+          StartLabel = EntrySym;
+          BaseState = -1;
+        } else {
+          const auto *FuncletPad = cast<FuncletPadInst>(
+              FuncletStart->getBasicBlock()->getFirstNonPHIIt());
+          auto BaseIt = EHInfo->FuncletBaseStateMap.find(FuncletPad);
+          assert(BaseIt != EHInfo->FuncletBaseStateMap.end() &&
+                 "Missing FuncletBaseStateMap entry for catch funclet");
+          BaseState = BaseIt->second;
+          StartLabel = FuncletStart->getSymbol();
+        }
+        IPToStateTable.push_back({StartLabel, BaseState});
+
+        int CurState = BaseState;
+        const MCSymbol *CurEnd = nullptr;
+        bool VisitingInvoke = false;
+        for (auto MBBIt = FuncletStart; MBBIt != FuncletEnd; ++MBBIt) {
+          for (const MachineInstr &MI : *MBBIt) {
+            if (!VisitingInvoke && CurState != BaseState && MI.isCall() &&
+                !isWinPPCNoUnwindCall(MI)) {
+              IPToStateTable.push_back({CurEnd, BaseState});
+              CurState = BaseState;
+              CurEnd = nullptr;
+              continue;
+            }
+            if (!MI.isEHLabel())
+              continue;
+            MCSymbol *Label = MI.getOperand(0).getMCSymbol();
+            if (Label == CurEnd) {
+              VisitingInvoke = false;
+              continue;
+            }
+            auto MapIt = EHInfo->LabelToStateMap.find(Label);
+            if (MapIt == EHInfo->LabelToStateMap.end())
+              continue;
+            int NewState = MapIt->second.first;
+            const MCSymbol *NewEnd = MapIt->second.second;
+            VisitingInvoke = true;
+            if (NewState != CurState) {
+              IPToStateTable.push_back({Label, NewState});
+              CurState = NewState;
+            }
+            CurEnd = NewEnd;
+          }
+        }
+        if (CurState != BaseState && CurEnd)
+          IPToStateTable.push_back({CurEnd, BaseState});
+      }
+
+      // Emit NT 4.0 PPC __CxxFrameHandler FuncInfo and subtables in .rdata
+      // using 32-bit absolute ADDR32 VAs and magic 0x19930520.
+      MCSectionCOFF *RDataSec = OutContext.getCOFFSection(
+          ".rdata",
+          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ);
+      if (ComdatSym)
+        RDataSec = OutContext.getAssociativeCOFFSection(RDataSec, ComdatSym);
+
+      HandlerDataSym = OutContext.createTempSymbol("cxx_funcinfo");
+      MCSymbol *UnwindMapSym =
+          EHInfo->CxxUnwindMap.empty()
+              ? nullptr
+              : OutContext.createTempSymbol("cxx_unwindmap");
+      MCSymbol *TryBlockMapSym =
+          EHInfo->TryBlockMap.empty()
+              ? nullptr
+              : OutContext.createTempSymbol("cxx_trymap");
+      MCSymbol *IPToStateSym =
+          IPToStateTable.empty()
+              ? nullptr
+              : OutContext.createTempSymbol("cxx_ip2state");
+
+      auto EmitPtrOrZero = [&](const MCSymbol *Sym) {
+        if (Sym)
+          OutStreamer->emitValue(MCSymbolRefExpr::create(Sym, OutContext), 4);
+        else
+          OutStreamer->emitInt32(0);
+      };
+
+      OutStreamer->pushSection();
+      OutStreamer->switchSection(RDataSec);
+      OutStreamer->emitValueToAlignment(Align(4));
+
+      // FuncInfo (32 bytes):
+      //   uint32_t MagicNumber (0x19930520)
+      //   int32_t  MaxState
+      //   void    *pUnwindMap
+      //   uint32_t nTryBlocks
+      //   void    *pTryBlockMap
+      //   uint32_t nIPMapEntries
+      //   void    *pIPtoStateMap
+      //   int32_t  dispUnwindHelp (0 on NT 4.0 PPC)
+      OutStreamer->emitLabel(HandlerDataSym);
+      OutStreamer->emitInt32(0x19930520);
+      OutStreamer->emitInt32(EHInfo->CxxUnwindMap.size());
+      EmitPtrOrZero(UnwindMapSym);
+      OutStreamer->emitInt32(EHInfo->TryBlockMap.size());
+      EmitPtrOrZero(TryBlockMapSym);
+      OutStreamer->emitInt32(IPToStateTable.size());
+      EmitPtrOrZero(IPToStateSym);
+      OutStreamer->emitInt32(0);
+
+      // UnwindMapEntry { int32_t ToState; void (*Action)(); }
+      if (UnwindMapSym) {
+        OutStreamer->emitLabel(UnwindMapSym);
+        for (const CxxUnwindMapEntry &UME : EHInfo->CxxUnwindMap) {
+          auto *CleanupMBB =
+              dyn_cast_if_present<MachineBasicBlock *>(UME.Cleanup);
+          OutStreamer->emitInt32(UME.ToState);
+          EmitPtrOrZero(CleanupMBB ? CleanupMBB->getSymbol() : nullptr);
+        }
+      }
+
+      // TryBlockMapEntry { TryLow, TryHigh, CatchHigh, nCatches, pHandlerArray }
+      if (TryBlockMapSym) {
+        OutStreamer->emitLabel(TryBlockMapSym);
+        SmallVector<MCSymbol *, 2> HandlerMapSyms;
+        for (const WinEHTryBlockMapEntry &TBME : EHInfo->TryBlockMap) {
+          MCSymbol *HSym =
+              TBME.HandlerArray.empty()
+                  ? nullptr
+                  : OutContext.createTempSymbol("cxx_handlermap");
+          HandlerMapSyms.push_back(HSym);
+          OutStreamer->emitInt32(TBME.TryLow);
+          OutStreamer->emitInt32(TBME.TryHigh);
+          OutStreamer->emitInt32(TBME.CatchHigh);
+          OutStreamer->emitInt32(TBME.HandlerArray.size());
+          EmitPtrOrZero(HSym);
+        }
+
+        // HandlerType (16 bytes): { Adjectives, pType, dispCatchObj, Handler }
+        for (size_t I = 0, E = EHInfo->TryBlockMap.size(); I != E; ++I) {
+          if (!HandlerMapSyms[I])
+            continue;
+          OutStreamer->emitLabel(HandlerMapSyms[I]);
+          for (const WinEHHandlerType &HT :
+               EHInfo->TryBlockMap[I].HandlerArray) {
+            auto *HandlerMBB =
+                dyn_cast_if_present<MachineBasicBlock *>(HT.Handler);
+            int32_t CatchObjOffset = 0;
+            if (HT.CatchObj.FrameIndex != INT_MAX) {
+              CatchObjOffset = static_cast<int32_t>(
+                  MF->getFrameInfo().getObjectOffset(HT.CatchObj.FrameIndex));
+              assert(CatchObjOffset != 0 &&
+                     "Illegal zero catch object offset!");
+            }
+            OutStreamer->emitInt32(HT.Adjectives);
+            EmitPtrOrZero(HT.TypeDescriptor ? getSymbol(HT.TypeDescriptor)
+                                            : nullptr);
+            OutStreamer->emitInt32(CatchObjOffset);
+            EmitPtrOrZero(HandlerMBB ? HandlerMBB->getSymbol() : nullptr);
+          }
+        }
+      }
+
+      // IPtoStateMapEntry { uint32_t Pc; int32_t State; }
+      if (IPToStateSym) {
+        OutStreamer->emitLabel(IPToStateSym);
+        for (const auto &[Sym, State] : IPToStateTable) {
+          EmitPtrOrZero(Sym);
+          OutStreamer->emitInt32(State);
+        }
+      }
+
+      OutStreamer->popSection();
+
+      // ExceptionHandler points to the __CxxFrameHandler descriptor.
+      ExceptionHandlerSym = getSymbol(PerFn);
+    }
   }
 
   // Emit 20-byte Windows NT PowerPC RUNTIME_FUNCTION entries in .pdata:
@@ -4050,8 +4310,13 @@ void PPCWinCOFFAsmPrinter::emitFunctionBodyEnd() {
   OutStreamer->switchSection(PDataSec);
   EmitPDataEntry(EntrySym, ParentEndSym, ExceptionHandlerSym, HandlerDataSym,
                  CurrentPrologEndSym);
-  for (const WinFuncletInfo &FI : Funclets)
-    EmitPDataEntry(FI.BeginSym, FI.EndSym, nullptr, nullptr, FI.PrologEndSym);
+  for (const WinFuncletInfo &FI : Funclets) {
+    if (Per == EHPersonality::MSVC_CXX && !FI.MBB->isCleanupFuncletEntry())
+      EmitPDataEntry(FI.BeginSym, FI.EndSym, ExceptionHandlerSym,
+                     HandlerDataSym, FI.PrologEndSym);
+    else
+      EmitPDataEntry(FI.BeginSym, FI.EndSym, nullptr, nullptr, FI.PrologEndSym);
+  }
   OutStreamer->popSection();
 }
 

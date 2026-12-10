@@ -1743,13 +1743,15 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
 
   // Replace the FrameIndex with base register with GPR1 (SP) or GPR31 (FP).
-  // On Windows NT PowerPC, prologue CSR spills must use r1 so RtlVirtualUnwind
-  // recognizes them, and SEH cleanup funclets hold the parent's FP in r31 so
-  // their own stack slots must also use r1.
+  // On Windows NT PowerPC, prologue CSR spills (FrameSetup) and epilogue CSR
+  // restores (FrameDestroy) must use r1 so RtlVirtualUnwind recognizes spills
+  // and funclets spill/restore CSRs in their own frame while accessing parent
+  // locals and catch objects through r31.
   Register BaseReg =
       FrameIndex < 0 ? getBaseRegister(MF) : getFrameRegister(MF);
   if (Subtarget.isWinNTABI() &&
-      (MI.getFlag(MachineInstr::FrameSetup) || FI->isWinEHFuncletMBB(&MBB)))
+      (MI.getFlag(MachineInstr::FrameSetup) ||
+       MI.getFlag(MachineInstr::FrameDestroy)))
     BaseReg = PPC::R1;
   MI.getOperand(FIOperandNum).ChangeToRegister(BaseReg, false);
 

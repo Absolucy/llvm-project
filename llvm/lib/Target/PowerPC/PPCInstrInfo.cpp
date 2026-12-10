@@ -66,8 +66,7 @@ void PPCInstrInfo::anchor() {}
 
 PPCInstrInfo::PPCInstrInfo(const PPCSubtarget &STI)
     : PPCGenInstrInfo(STI, RI, PPC::ADJCALLSTACKDOWN, PPC::ADJCALLSTACKUP,
-                      /* CatchRetOpcode */ -1,
-                      STI.isPPC64() ? PPC::BLR8 : PPC::BLR),
+                      PPC::CATCHRET, STI.isPPC64() ? PPC::BLR8 : PPC::BLR),
       Subtarget(STI), RI(STI.getTargetMachine()) {}
 
 const TargetRegisterClass *PPCInstrInfo::getInlineAsmMemoryOperandRegClass(

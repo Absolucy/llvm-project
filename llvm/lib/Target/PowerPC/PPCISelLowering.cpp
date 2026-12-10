@@ -14719,6 +14719,17 @@ PPCTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   case PPC::EH_SjLj_LongJmp64:
     return emitEHSjLjLongJmp(MI, BB);
 
+  case PPC::CATCHRET: {
+    MachineBasicBlock *TargetMBB = MI.getOperand(0).getMBB();
+    TargetMBB->setMachineBlockAddressTaken();
+    BuildMI(*BB, MI, MI.getDebugLoc(), TII->get(PPC::LOAD_CATCHRET_ADDR),
+            PPC::R3)
+        .addMBB(TargetMBB);
+    MI.addOperand(MachineOperand::CreateReg(PPC::R3, /*IsDef=*/false,
+                                            /*IsImplicit=*/true));
+    return BB;
+  }
+
   case PPC::ReadTB: {
     // To read the 64-bit time-base register on a 32-bit target, we read the
     // two halves. Should the counter have wrapped while it was being read, we

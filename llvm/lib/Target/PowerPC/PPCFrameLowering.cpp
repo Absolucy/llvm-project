@@ -18,7 +18,6 @@
 #include "PPCSubtarget.h"
 #include "PPCTargetMachine.h"
 #include "llvm/ADT/Statistic.h"
-#include "llvm/CodeGen/Analysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -37,22 +36,22 @@ STATISTIC(NumPESpillVSR, "Number of spills to vector in prologue");
 STATISTIC(NumPEReloadVSR, "Number of reloads from vector in epilogue");
 STATISTIC(NumPrologProbed, "Number of prologues probed");
 
-static bool needsWinSEHTOCSave(const PPCSubtarget &STI,
-                               const MachineFunction &MF) {
+static bool needsWinEHTOCSave(const PPCSubtarget &STI,
+                              const MachineFunction &MF) {
   if (!STI.isWinNTABI())
     return false;
   const Function &F = MF.getFunction();
-  return F.hasPersonalityFn() &&
-         classifyEHPersonality(F.getPersonalityFn()) ==
-             EHPersonality::MSVC_TableSEH;
+  if (!F.hasPersonalityFn())
+    return false;
+  EHPersonality Per = classifyEHPersonality(F.getPersonalityFn());
+  return Per == EHPersonality::MSVC_TableSEH || Per == EHPersonality::MSVC_CXX;
 }
 
 static bool needsWinTopSaveArea(const PPCSubtarget &STI,
                                 const MachineFunction &MF) {
   if (!STI.isWinNTABI())
     return false;
-  return MF.getInfo<PPCFunctionInfo>()->mustSaveLR() ||
-         needsWinSEHTOCSave(STI, MF);
+  return MF.getInfo<PPCFunctionInfo>()->mustSaveLR();
 }
 
 static int64_t computeReturnSaveOffset(const PPCSubtarget &STI) {
@@ -397,7 +396,7 @@ bool PPCFrameLowering::needsFP(const MachineFunction &MF) const {
          MFI.hasStackMap() || MFI.hasPatchPoint() || MF.exposesReturnsTwice() ||
          (Subtarget.isWinNTABI() &&
           (MF.hasEHFunclets() || MF.hasEHScopes() ||
-           needsWinSEHTOCSave(Subtarget, MF))) ||
+           needsWinEHTOCSave(Subtarget, MF))) ||
          (MF.getTarget().Options.GuaranteedTailCallOpt &&
           MF.getInfo<PPCFunctionInfo>()->hasFastCall());
 }
@@ -652,10 +651,13 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
   assert((isSVR4ABI || Subtarget.isAIXABI() || Subtarget.isWinNTABI()) &&
          "Unsupported PPC ABI.");
 
-  // Windows NT PowerPC SEH cleanup funclets have a dedicated prologue:
-  // on entry from __C_ExecuteTerminationHandler, r2 holds the parent's
-  // EstablisherFrame (parent caller SP), r3 holds AbnormalTermination (1),
-  // and r31 holds __C_ExecuteTerminationHandler's saved LR (must preserve).
+  // Windows NT PowerPC SEH and C++ EH funclets have a dedicated prologue:
+  // on entry from __C_ExecuteTerminationHandler or msvcrt _CallSettingFrame,
+  // r2 holds the parent's EstablisherFrame (parent caller SP). For catch
+  // funclets, save the incoming r2 (parent EstablisherFrame) at 8(r1) before
+  // allocating our frame so msvcrt _GetEstablisherFrame can chain nested
+  // exceptions back to the parent frame. Cleanup funclets must not touch 8(r1)
+  // because ntdll's leaf __C_ExecuteTerminationHandler saves its r2 there.
   if (Subtarget.isWinNTABI() && MBB.isEHFuncletEntry()) {
     uint64_t FrameSize = MFI.getStackSize();
     int64_t NegFrameSize = -static_cast<int64_t>(FrameSize);
@@ -669,6 +671,14 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
       int FPIndex = FI->getFramePointerSaveIndex();
       assert(FPIndex && "No Frame Pointer Save Slot!");
       FPOffset = MFI.getObjectOffset(FPIndex);
+    }
+
+    if (!MBB.isCleanupFuncletEntry()) {
+      BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
+          .addReg(PPC::R2)
+          .addImm(8)
+          .addReg(PPC::R1)
+          .setMIFlag(MachineInstr::FrameSetup);
     }
 
     if (MustSaveLR) {
@@ -730,9 +740,9 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
       }
     }
 
-    // Reload module TOC pointer r2 from parent's EstablisherFrame - 4 slot.
+    // Reload module TOC pointer r2 from parent's EstablisherFrame + 8 slot.
     BuildMI(MBB, MBBI, dl, TII.get(PPC::LWZ), PPC::R2)
-        .addImm(-4)
+        .addImm(8)
         .addReg(PPC::R2)
         .setMIFlag(MachineInstr::FrameSetup);
 
@@ -1029,14 +1039,15 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
       (HasSTUX || !isInt<16>(FrameSize + LROffset) || HasROPProtect))
     SaveLR(LROffset);
 
-  // Save the TOC register at EstablisherFrame - 4 for Windows NT PPC SEH so
-  // RtlUnwind2 (via RtlVirtualUnwind) and filter/finally funclets can recover
-  // the module TOC pointer.
-  bool SaveWinSEHTOC = needsWinSEHTOCSave(Subtarget, MF);
-  if (SaveWinSEHTOC && HasSTUX) {
+  // Save the TOC register at caller_sp + 8 (the NT PowerPC ABI EH slot) for
+  // Windows NT PPC SEH and C++ EH parent functions. Funclets reload r2 from
+  // 8(EstablisherFrame), RtlVirtualUnwind restores parent r2 across cross-DLL
+  // throws, and msvcrt _GetEstablisherFrame inspects *(EstablisherFrame + 8)
+  // to distinguish parent frames (non-stack TOC) from catch funclets.
+  if (needsWinEHTOCSave(Subtarget, MF)) {
     BuildMI(MBB, MBBI, dl, TII.get(PPC::STW))
         .addReg(TOCReg)
-        .addImm(-4)
+        .addImm(8)
         .addReg(SPReg);
   }
 
@@ -1095,12 +1106,6 @@ void PPCFrameLowering::emitPrologue(MachineFunction &MF,
           .addReg(SPReg)
           .addImm(NegFrameSize)
           .addReg(SPReg);
-      if (SaveWinSEHTOC) {
-        BuildMI(MBB, StackUpdateLoc, dl, TII.get(PPC::STW))
-            .addReg(TOCReg)
-            .addImm(FrameSize - 4)
-            .addReg(SPReg);
-      }
     } else {
       TII.materializeImmPostRA(MBB, MBBI, dl, ScratchReg, NegFrameSize);
       BuildMI(MBB, MBBI, dl, StoreUpdtIdxInst, SPReg)
@@ -2262,19 +2267,6 @@ void PPCFrameLowering::processFunctionBeforeFrameFinalized(MachineFunction &MF,
     }
   }
 
-  // Record basic blocks belonging to Windows NT PPC SEH cleanup funclets so
-  // frame index elimination addresses funclet spills via SP (r1) instead of
-  // FP (r31, which holds the parent function's frame pointer).
-  if (Subtarget.isWinNTABI() && MF.hasEHFunclets()) {
-    PPCFunctionInfo *PFI = MF.getInfo<PPCFunctionInfo>();
-    DenseMap<const MachineBasicBlock *, int> Membership =
-        getEHScopeMembership(MF);
-    int EntryScope = Membership[&MF.front()];
-    for (const auto &[MBB, Scope] : Membership)
-      if (Scope != EntryScope)
-        PFI->addWinEHFuncletMBB(MBB);
-  }
-
   // Early exit if no callee saved registers are modified!
   if (CSI.empty() && !needsFP(MF)) {
     addScavengingSpillSlot(MF, RS);
@@ -2932,6 +2924,13 @@ bool PPCFrameLowering::restoreCalleeSavedRegisters(
            "Only set CR[2|3|4]Spilled on 32-bit SVR4/WinNT.");
     bool is31 = needsFP(*MF);
     restoreCRs(is31, CR2Spilled, CR3Spilled, CR4Spilled, MBB, I, CSI, CSIIndex);
+  }
+
+  if (Subtarget.isWinNTABI()) {
+    MachineBasicBlock::iterator StartIt =
+        AtStart ? MBB.begin() : std::next(BeforeI);
+    for (auto It = StartIt; It != MI; ++It)
+      It->setFlag(MachineInstr::FrameDestroy);
   }
 
   return true;

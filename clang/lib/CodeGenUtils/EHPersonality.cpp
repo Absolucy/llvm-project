@@ -41,6 +41,8 @@ const EHPersonality EHPersonality::MSVC_except_handler = {"_except_handler3",
                                                           nullptr};
 const EHPersonality EHPersonality::MSVC_C_specific_handler = {
     "__C_specific_handler", nullptr};
+const EHPersonality EHPersonality::MSVC_CxxFrameHandler = {
+    "__CxxFrameHandler", nullptr};
 const EHPersonality EHPersonality::MSVC_CxxFrameHandler3 = {
     "__CxxFrameHandler3", nullptr};
 const EHPersonality EHPersonality::GNU_Wasm_CPlusPlus = {
@@ -54,7 +56,8 @@ static const EHPersonality &getCPersonality(const TargetInfo &Target,
                                             const CodeGenOptions &CGOpts) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return T.isPPC32() ? EHPersonality::MSVC_CxxFrameHandler
+                       : EHPersonality::MSVC_CxxFrameHandler3;
   if (CGOpts.hasSjLjExceptions())
     return EHPersonality::GNU_C_SJLJ;
   if (CGOpts.hasDWARFExceptions())
@@ -69,7 +72,8 @@ static const EHPersonality &getObjCPersonality(const TargetInfo &Target,
                                                const LangOptions &L) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return T.isPPC32() ? EHPersonality::MSVC_CxxFrameHandler
+                       : EHPersonality::MSVC_CxxFrameHandler3;
   if (T.isWasm())
     return EHPersonality::GNU_Wasm_CPlusPlus;
 
@@ -101,7 +105,8 @@ const EHPersonality &getCXXEHPersonality(const TargetInfo &Target,
                                          const CodeGenOptions &CGOpts) {
   const llvm::Triple &T = Target.getTriple();
   if (T.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return T.isPPC32() ? EHPersonality::MSVC_CxxFrameHandler
+                       : EHPersonality::MSVC_CxxFrameHandler3;
   if (T.isOSAIX())
     return EHPersonality::XL_CPlusPlus;
   if (CGOpts.hasSjLjExceptions())
@@ -124,7 +129,8 @@ static const EHPersonality &getObjCXXPersonality(const TargetInfo &Target,
                                                  const LangOptions &L) {
   auto Triple = Target.getTriple();
   if (Triple.isWindowsMSVCEnvironment())
-    return EHPersonality::MSVC_CxxFrameHandler3;
+    return Triple.isPPC32() ? EHPersonality::MSVC_CxxFrameHandler
+                            : EHPersonality::MSVC_CxxFrameHandler3;
   if (Triple.isWasm())
     return EHPersonality::GNU_Wasm_CPlusPlus;
 

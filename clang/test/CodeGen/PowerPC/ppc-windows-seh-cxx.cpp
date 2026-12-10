@@ -1,8 +1,10 @@
 // RUN: %clang_cc1 -triple powerpcle-pc-windows-msvc -fms-extensions -O2 -emit-llvm -o - %s | FileCheck %s
+// RUN: %clang_cc1 -triple powerpcle-pc-windows-msvc -fms-extensions -fexceptions -fcxx-exceptions -O2 -emit-llvm -o - %s | FileCheck %s --check-prefix=CXXEH
 
 // CHECK-DAG: @"??_R0?AVDerived@@@8" = linkonce_odr global
 // CHECK-DAG: @"??_R4Derived@@6B@" = linkonce_odr constant
 // CHECK-DAG: @"??_7Derived@@6B@" = alias ptr
+// CXXEH-DAG: @_TI1H = linkonce_odr unnamed_addr constant %eh.ThrowInfo
 
 extern "C" {
 int risky(int *p);
@@ -71,3 +73,24 @@ public:
 int call_virt(Base *b) { return b->get(); }
 void anchor_derived(Derived *d) { (void)d->get(); }
 Derived make_derived(int a, int b) { return Derived(a, b); }
+
+#ifdef __cpp_exceptions
+extern void may_throw_cxx();
+// CXXEH-LABEL: define dso_local {{.*}}i32 @"?cxx_try_catch@@YAHH@Z"(i32 noundef %x)
+// CXXEH-SAME: personality ptr @__CxxFrameHandler
+// CXXEH: invoke void @_CxxThrowException(
+// CXXEH: invoke void @"?may_throw_cxx@@YAXXZ"()
+// CXXEH: catchpad within {{.*}} [ptr @"??_R0H@8", i32 0, ptr %e]
+// CXXEH: catchret from
+// CXXEH: declare dso_local i32 @__CxxFrameHandler(...)
+int cxx_try_catch(int x) {
+  try {
+    if (x < 0)
+      throw x;
+    may_throw_cxx();
+    return 0;
+  } catch (int e) {
+    return e + 1;
+  }
+}
+#endif

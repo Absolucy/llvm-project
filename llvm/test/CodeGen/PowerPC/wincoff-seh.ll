@@ -91,8 +91,8 @@ ehcleanup:
 }
 
 ; ASM-LABEL: ..TestExcept:
+; ASM: stw 2, 8(1)
 ; ASM: stwu 1, -[[FSE:[0-9]+]](1)
-; ASM: stw 2, {{[0-9]+}}(1)
 ; ASM: stw 31, {{[0-9]+}}(1)
 ; ASM: mr 31, 1
 ; ASM: [[PROLOG_E:\.Ltmp[0-9]+]]:
@@ -101,7 +101,7 @@ ehcleanup:
 ; ASM: .LTestExcept$parent_frame_offset = -[[FSE]]
 ; ASM: [[FILT:\.Lseh_filt[0-9]+]]:
 ; ASM-NEXT: mr 4, 2
-; ASM-NEXT: lwz 2, -4(2)
+; ASM-NEXT: lwz 2, 8(2)
 ; ASM-NEXT: b "..?filt$0@0@TestExcept@@"
 ; ASM: .section .rdata,"dr"
 ; ASM: [[SCOPE_E:\.Lseh_scope[0-9]+]]:
@@ -136,8 +136,8 @@ ehcleanup:
 ; ASM: .long __C_specific_handler
 
 ; ASM-LABEL: ..TestFinally:
+; ASM: stw 2, 8(1)
 ; ASM: stwu 1, -[[FSF:[0-9]+]](1)
-; ASM: stw 2, {{[0-9]+}}(1)
 ; ASM: bl ..risky
 ; ASM: # %ehcleanup
 ; ASM: mflr 0
@@ -145,7 +145,7 @@ ehcleanup:
 ; ASM: stw 0, {{[0-9]+}}(1)
 ; ASM: stw 31, {{[0-9]+}}(1)
 ; ASM: addi 31, 2, -[[FSF]]
-; ASM: lwz 2, -4(2)
+; ASM: lwz 2, 8(2)
 ; ASM: add 4, 31,
 ; ASM: bl ..cleanup_fn
 ; ASM: .section .pdata,"dr"
