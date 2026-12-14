@@ -1549,18 +1549,45 @@ Value *CodeGenFunction::EmitPPCBuiltinExpr(unsigned BuiltinID,
     return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ppc_amo_stwat),
                               {Op0, Op1, Op2});
   }
+  case PPC::BI__builtin_get_pvr:
+  case PPC::BI__builtin_get_sprg1: {
+    bool IsPVR = BuiltinID == PPC::BI__builtin_get_pvr;
+    Value *Reg =
+        Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ppc_mfspr, Int32Ty),
+                           Builder.getInt32(IsPVR ? 287 : 273));
+    return IsPVR ? Reg : Builder.CreateIntToPtr(Reg, ConvertType(E->getType()));
+  }
+  case PPC::BI__builtin_get_msr: {
+    // llvm.ppc.mfmsr is memory(none), so repeated reads can be folded
+    // across mtmsr. NT uses these reads around interrupt state changes.
+    auto *FTy = llvm::FunctionType::get(Int32Ty, false);
+    return Builder.CreateCall(llvm::InlineAsm::get(
+        FTy, "mfmsr $0", "=r,~{memory}", /*hasSideEffects=*/true));
+  }
+  case PPC::BI__builtin_set_msr:
+    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ppc_mtmsr),
+                              EmitScalarExpr(E->getArg(0)));
+  case PPC::BI__builtin_isync:
+    return Builder.CreateCall(CGM.getIntrinsic(Intrinsic::ppc_isync));
+  case PPC::BI__builtin_get_gpr13:
   case PPC::BI__gregister_get: {
-    Expr::EvalResult Result;
-    if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
-      llvm_unreachable("Sema ensures __gregister_get regnum is constant");
-    std::string Reg = "r" + std::to_string(Result.Val.getInt().getZExtValue());
+    std::string Reg = "r13";
+    if (BuiltinID == PPC::BI__gregister_get) {
+      Expr::EvalResult Result;
+      if (!E->getArg(0)->EvaluateAsInt(Result, CGM.getContext()))
+        llvm_unreachable("Sema ensures __gregister_get regnum is constant");
+      Reg = "r" + std::to_string(Result.Val.getInt().getZExtValue());
+    }
     LLVMContext &Context = CGM.getLLVMContext();
     llvm::Metadata *Ops[] = {llvm::MDString::get(Context, Reg)};
     llvm::Value *MD =
         llvm::MetadataAsValue::get(Context, llvm::MDNode::get(Context, Ops));
     llvm::Function *F =
         CGM.getIntrinsic(Intrinsic::read_volatile_register, {Int32Ty});
-    return Builder.CreateCall(F, MD);
+    Value *Val = Builder.CreateCall(F, MD);
+    if (BuiltinID == PPC::BI__builtin_get_gpr13)
+      return Builder.CreateIntToPtr(Val, ConvertType(E->getType()));
+    return Val;
   }
   case PPC::BI__builtin_amo_stdat_s: {
     Value *Op0 = EmitScalarExpr(E->getArg(0));

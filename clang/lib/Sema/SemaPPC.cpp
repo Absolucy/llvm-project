@@ -205,6 +205,14 @@ bool SemaPPC::CheckPPCBuiltinFunctionCall(const TargetInfo &TI,
            SemaRef.BuiltinConstantArgRange(TheCall, 2, 0, 15);
   case PPC::BI__builtin_altivec_dss:
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 0, 3);
+  case PPC::BI__builtin_get_gpr13:
+  case PPC::BI__builtin_get_sprg1:
+    if (SemaRef.checkArgCount(TheCall, 0))
+      return true;
+    if (!TheCall->getType()->isPointerType())
+      return Diag(TheCall->getBeginLoc(), diag::err_builtin_redeclare)
+             << TheCall->getDirectCallee();
+    return false;
   case PPC::BI__gregister_get:
     return SemaRef.BuiltinConstantArgRange(TheCall, 0, 1, 31);
   case PPC::BI__builtin_tbegin:

@@ -896,7 +896,11 @@ void PPCTargetInfo::adjust(DiagnosticsEngine &Diags, LangOptions &Opts,
 
 llvm::SmallVector<Builtin::InfosShard>
 PPCTargetInfo::getTargetBuiltins() const {
-  return {{&BuiltinStrings, BuiltinInfos}};
+  llvm::ArrayRef<Builtin::Info> Infos(BuiltinInfos);
+  if (!getTriple().isOSWindows() || !getTriple().isArch32Bit())
+    Infos =
+        Infos.take_front(PPC::BI__builtin_get_gpr13 - Builtin::FirstTSBuiltin);
+  return {{&BuiltinStrings, Infos}};
 }
 
 bool PPCTargetInfo::validateCpuSupports(StringRef FeatureStr) const {

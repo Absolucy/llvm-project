@@ -1280,6 +1280,15 @@ CUSTOM_BUILTIN(galois_field_mult_xts, galois_field_mult, "VVV", false,
 // Windows NT PowerPC MSVC intrinsics
 BUILTIN(__gregister_get, "UiIUi", "nc")
 
+// Keep Windows-only builtins last. PPCTargetInfo omits this suffix on other
+// targets. NT headers supply the record pointer types for the TEB and PCR.
+BUILTIN(__builtin_get_gpr13, "", "nT")
+BUILTIN(__builtin_get_sprg1, "", "nT")
+BUILTIN(__builtin_get_pvr, "ULi", "n")
+BUILTIN(__builtin_get_msr, "ULi", "n")
+BUILTIN(__builtin_set_msr, "vULi", "n")
+BUILTIN(__builtin_isync, "v", "n")
+
 // FIXME: Obviously incomplete.
 
 #undef BUILTIN

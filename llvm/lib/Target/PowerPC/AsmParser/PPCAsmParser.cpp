@@ -1782,24 +1782,36 @@ void PPCAsmParser::parseDirectiveStruct() {
           Sym, MCConstantExpr::create(Offset, getContext()));
       continue;
     }
-    if (Name != ".space" && Name != ".align")
+    if (Name != ".space" && Name != ".align" && Name != ".long")
       return;
     Parser.Lex();
-    int64_t Size;
-    if (Parser.parseAbsoluteExpression(Size))
-      return;
-    if (Name == ".align") {
-      if (!isUInt<5>(Size)) {
-        Error(Loc, "invalid structure alignment");
-        return;
-      }
-      Offset = alignTo(Offset, 1ULL << Size);
+    if (Name == ".long") {
+      // PASM binds the label before aligning the first word. Initializers
+      // in a .struct advance the offset without emitting data or fixups.
+      Offset = alignTo(Offset, 4);
+      do {
+        const MCExpr *Ignored;
+        if (Parser.parseExpression(Ignored))
+          return;
+        Offset += 4;
+      } while (parseOptionalToken(AsmToken::Comma));
     } else {
-      if (!isUInt<32>(Size)) {
-        Error(Loc, "invalid structure field size");
+      int64_t Size;
+      if (Parser.parseAbsoluteExpression(Size))
         return;
+      if (Name == ".align") {
+        if (!isUInt<5>(Size)) {
+          Error(Loc, "invalid structure alignment");
+          return;
+        }
+        Offset = alignTo(Offset, 1ULL << Size);
+      } else {
+        if (!isUInt<32>(Size)) {
+          Error(Loc, "invalid structure field size");
+          return;
+        }
+        Offset += Size;
       }
-      Offset += Size;
     }
     if (!isUInt<32>(Offset)) {
       Error(Loc, "structure offset overflow");
@@ -1849,16 +1861,18 @@ bool PPCAsmParser::ParseDirective(AsmToken DirectiveID) {
     return parsePASMSection(IDVal == ".new_section");
   if (IsCOFF && IDVal == ".struct")
     parseDirectiveStruct();
-  else if (IsCOFF &&
-           (IDVal == ".pdata" || IDVal == ".rdata" || IDVal == ".reldata")) {
+  else if (IsCOFF && (IDVal == ".pdata" || IDVal == ".rdata" ||
+                      IDVal == ".reldata" || IDVal == ".ydata")) {
     if (getParser().parseEOL())
       return false;
     const auto *MOFI = getContext().getObjectFileInfo();
-    if (IDVal == ".reldata") {
-      // PASM uses a separate writable section for NT service descriptors.
-      MCSectionCOFF *Section = getContext().getCOFFSection(
-          IDVal, COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
-                     COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE);
+    if (IDVal == ".reldata" || IDVal == ".ydata") {
+      // Service descriptors are writable. Exception scope tables are not.
+      unsigned Flags =
+          COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+      if (IDVal == ".reldata")
+        Flags |= COFF::IMAGE_SCN_MEM_WRITE;
+      MCSectionCOFF *Section = getContext().getCOFFSection(IDVal, Flags);
       Section->ensureMinAlignment(Align(8));
       getStreamer().switchSection(Section);
     } else {
