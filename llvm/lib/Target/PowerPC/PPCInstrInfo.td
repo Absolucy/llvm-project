@@ -5181,9 +5181,9 @@ def RLWIMIbm : PPCAsmPseudo<"rlwimi $rA, $rS, $n, $b",
 def RLWIMIbm_rec : PPCAsmPseudo<"rlwimi. $rA, $rS, $n, $b",
                             (ins g8rc:$rA, g8rc:$rS, u5imm:$n, i32imm:$b)>;
 def RLWNMbm : PPCAsmPseudo<"rlwnm $rA, $rS, $n, $b",
-                          (ins g8rc:$rA, g8rc:$rS, u5imm:$n, i32imm:$b)>;
+                          (ins g8rc:$rA, g8rc:$rS, g8rc:$n, i32imm:$b)>;
 def RLWNMbm_rec : PPCAsmPseudo<"rlwnm. $rA, $rS, $n, $b",
-                           (ins g8rc:$rA, g8rc:$rS, u5imm:$n, i32imm:$b)>;
+                           (ins g8rc:$rA, g8rc:$rS, g8rc:$n, i32imm:$b)>;
 def PPCLdFixedAddr :
   PPCPostRAExpPseudo<(outs gprc:$rT), (ins i32imm:$imm),
                      [(set i32:$rT, (int_ppc_fixed_addr_ld timm:$imm))],

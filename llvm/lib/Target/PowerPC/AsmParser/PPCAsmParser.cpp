@@ -16,10 +16,12 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbolELF.h"
@@ -32,11 +34,27 @@ using namespace llvm;
 
 DEFINE_PPC_REGCLASSES
 
+// NT PASM accepts registers without a percent prefix. Keep bare identifiers
+// as expressions so a branch to a symbol named "sp" remains a branch.
+static int64_t getPASMRegister(StringRef Name, bool GPROnly = false) {
+  if (Name.equals_insensitive("r.sp") || Name.equals_insensitive("sp"))
+    return 1;
+  if (Name.equals_insensitive("r.toc") || Name.equals_insensitive("rtoc"))
+    return 2;
+  if (!Name.consume_front_insensitive("r") &&
+      (GPROnly || !Name.consume_front_insensitive("f")))
+    return -1;
+  Name.consume_front(".");
+  unsigned Number;
+  if (Name.getAsInteger(10, Number) || Number > 31)
+    return -1;
+  return Number;
+}
+
 // Evaluate an expression containing condition register
 // or condition register field symbols.  Returns positive
 // value on success, or -1 on error.
-static int64_t
-EvaluateCRExpr(const MCExpr *E) {
+static int64_t EvaluateCRExpr(const MCExpr *E, bool IsCOFF) {
   switch (E->getKind()) {
   case MCExpr::Constant: {
     int64_t Res = cast<MCConstantExpr>(E)->getValue();
@@ -52,6 +70,13 @@ EvaluateCRExpr(const MCExpr *E) {
     if (Name == "eq") return 2;
     if (Name == "so") return 3;
     if (Name == "un") return 3;
+
+    if (IsCOFF && Name.consume_front_insensitive("cr.")) {
+      unsigned Number;
+      if (Name.getAsInteger(10, Number) || Number > 7)
+        return -1;
+      return Number;
+    }
 
     if (Name == "cr0") return 0;
     if (Name == "cr1") return 1;
@@ -70,8 +95,8 @@ EvaluateCRExpr(const MCExpr *E) {
 
   case MCExpr::Binary: {
     const MCBinaryExpr *BE = cast<MCBinaryExpr>(E);
-    int64_t LHSVal = EvaluateCRExpr(BE->getLHS());
-    int64_t RHSVal = EvaluateCRExpr(BE->getRHS());
+    int64_t LHSVal = EvaluateCRExpr(BE->getLHS(), IsCOFF);
+    int64_t RHSVal = EvaluateCRExpr(BE->getRHS(), IsCOFF);
     int64_t Res;
 
     if (LHSVal < 0 || RHSVal < 0)
@@ -119,6 +144,8 @@ class PPCAsmParser : public MCTargetAsmParser {
 
   bool parseOperand(OperandVector &Operands);
 
+  void parseDirectiveStruct();
+  bool parsePASMSection(bool DeclareOnly);
   bool parseDirectiveWord(unsigned Size, AsmToken ID);
   bool parseDirectiveTC(unsigned Size, AsmToken ID);
   bool parseDirectiveMachine(SMLoc L);
@@ -143,9 +170,11 @@ class PPCAsmParser : public MCTargetAsmParser {
 
 
 public:
-  PPCAsmParser(const MCSubtargetInfo &STI, MCAsmParser &,
+  PPCAsmParser(const MCSubtargetInfo &STI, MCAsmParser &Parser,
                const MCInstrInfo &MII)
       : MCTargetAsmParser(STI, MII), IsPPC64(STI.getTargetTriple().isPPC64()) {
+    if (STI.getTargetTriple().isOSBinFormatCOFF())
+      Parser.addAliasForDirective(".asciiz", ".asciz");
     // Initialize the set of available features.
     setAvailableFeatures(ComputeAvailableFeatures(STI.getFeatureBits()));
   }
@@ -192,7 +221,8 @@ struct PPCOperand : public MCParsedAsmOperand {
 
   struct ExprOp {
     const MCExpr *Val;
-    int64_t CRVal;     // Cached result of EvaluateCRExpr(Val)
+    int64_t CRVal;
+    int64_t PASMReg;
   };
 
   struct TLSRegOp {
@@ -258,9 +288,13 @@ public:
   int64_t getImmS16Context() const {
     assert((Kind == Immediate || Kind == ContextImmediate) &&
            "Invalid access!");
-    if (Kind == Immediate)
-      return Imm.Val;
-    return static_cast<int16_t>(Imm.Val);
+    if (Kind == ContextImmediate)
+      return static_cast<int16_t>(Imm.Val);
+    // NT headers spell negative displacements as 32-bit addresses.
+    if (Ctx.getTargetTriple().isOSBinFormatCOFF() && !IsPPC64 &&
+        isUInt<32>(Imm.Val))
+      return static_cast<int32_t>(Imm.Val);
+    return Imm.Val;
   }
   int64_t getImmU16Context() const {
     assert((Kind == Immediate || Kind == ContextImmediate) &&
@@ -287,12 +321,12 @@ public:
 
   unsigned getRegNum() const {
     assert(isRegNumber() && "Invalid access!");
-    return (unsigned)Imm.Val;
+    return Kind == Expression ? Expr.PASMReg : Imm.Val;
   }
 
   unsigned getFpReg() const {
     assert(isEvenRegNumber() && "Invalid access!");
-    return (unsigned)(Imm.Val >> 1);
+    return getRegNum() >> 1;
   }
 
   unsigned getVSReg() const {
@@ -332,7 +366,7 @@ public:
 
   unsigned getG8pReg() const {
     assert(isEvenRegNumber() && "Invalid access!");
-    return (unsigned)Imm.Val;
+    return getRegNum();
   }
 
   unsigned getCCReg() const {
@@ -413,7 +447,10 @@ public:
                                  (Kind == Immediate && isInt<16>(getImm()) &&
                                   (getImm() & 3) == 0); }
   bool isImmZero() const { return Kind == Immediate && getImm() == 0; }
-  bool isRegNumber() const { return Kind == Immediate && isUInt<5>(getImm()); }
+  bool isRegNumber() const {
+    return (Kind == Immediate && isUInt<5>(getImm())) ||
+           (Kind == Expression && Expr.PASMReg >= 0);
+  }
   bool isACCRegNumber() const {
     return Kind == Immediate && isUInt<3>(getImm());
   }
@@ -444,7 +481,9 @@ public:
                                       (Kind == Immediate
                                        && isUInt<5>(getImm())); }
 
-  bool isEvenRegNumber() const { return isRegNumber() && (getImm() & 1) == 0; }
+  bool isEvenRegNumber() const {
+    return isRegNumber() && (getRegNum() & 1) == 0;
+  }
 
   bool isCRBitMask() const {
     return Kind == Immediate && isUInt<8>(getImm()) &&
@@ -619,8 +658,6 @@ public:
     assert(N == 1 && "Invalid number of operands!");
     switch (Kind) {
       case Immediate:
-        Inst.addOperand(MCOperand::createImm(getImm()));
-        break;
       case ContextImmediate:
         Inst.addOperand(MCOperand::createImm(getImmS16Context()));
         break;
@@ -725,7 +762,13 @@ public:
                                                 MCContext &Ctx) {
     auto Op = std::make_unique<PPCOperand>(Expression, Ctx);
     Op->Expr.Val = Val;
-    Op->Expr.CRVal = EvaluateCRExpr(Val);
+    bool IsCOFF = Ctx.getTargetTriple().isOSBinFormatCOFF();
+    Op->Expr.CRVal = EvaluateCRExpr(Val, IsCOFF);
+    Op->Expr.PASMReg = -1;
+    if (IsCOFF)
+      if (const auto *Ref = dyn_cast<MCSymbolRefExpr>(Val))
+        if (getSpecifier(Ref) == PPC::S_None)
+          Op->Expr.PASMReg = getPASMRegister(Ref->getSymbol().getName());
     Op->StartLoc = S;
     Op->EndLoc = E;
     Op->IsPPC64 = IsPPC64;
@@ -1465,8 +1508,6 @@ bool PPCAsmParser::parseExpression(const MCExpr *&EVal) {
   return false;
 }
 
-/// This handles registers in the form 'NN', '%rNN' for ELF platforms and
-/// rNN for MachO.
 bool PPCAsmParser::parseOperand(OperandVector &Operands) {
   MCAsmParser &Parser = getParser();
   SMLoc S = Parser.getTok().getLoc();
@@ -1475,6 +1516,24 @@ bool PPCAsmParser::parseOperand(OperandVector &Operands) {
 
   // Attempt to parse the next token as an immediate
   switch (getLexer().getKind()) {
+  case AsmToken::LBrac: {
+    // PASM spells a COFF TOCREL16 reference as [toc]symbol(r.toc).
+    if (!getSTI().getTargetTriple().isOSBinFormatCOFF())
+      return Error(S, "unknown operand");
+    Parser.Lex();
+    if (!getTok().is(AsmToken::Identifier) ||
+        !getTok().getString().equals_insensitive("toc"))
+      return Error(getTok().getLoc(), "expected 'toc'");
+    Parser.Lex();
+    if (parseToken(AsmToken::RBrac, "expected ']'"))
+      return true;
+    StringRef Name;
+    if (Parser.parseIdentifier(Name))
+      return Error(getTok().getLoc(), "expected TOC symbol");
+    EVal = MCSymbolRefExpr::create(getContext().getOrCreateSymbol(Name),
+                                   PPC::S_TOC, getContext());
+    break;
+  }
   // Special handling for register names.  These are interpreted
   // as immediates corresponding to the register number.
   case AsmToken::Percent: {
@@ -1577,6 +1636,13 @@ bool PPCAsmParser::parseOperand(OperandVector &Operands) {
         return Error(S, "invalid register number");
       break;
     case AsmToken::Identifier:
+      if (getSTI().getTargetTriple().isOSBinFormatCOFF()) {
+        IntVal = getPASMRegister(getTok().getString(), /*GPROnly=*/true);
+        if (IntVal >= 0) {
+          Parser.Lex();
+          break;
+        }
+      }
       if (getParser().parseParenExpression(EVal, E))
         return Error(S, "identifier does not expand to register number");
       if (!EVal->evaluateAsAbsolute(IntVal) || IntVal < 0 || IntVal > 31)
@@ -1676,10 +1742,121 @@ bool PPCAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   return false;
 }
 
+// PASM stack layouts use a separate absolute location counter. Consume
+// labels, padding and alignment without emitting bytes in the current section.
+// The next section switch (or another .struct) resumes normal parsing.
+void PPCAsmParser::parseDirectiveStruct() {
+  MCAsmParser &Parser = getParser();
+  int64_t Offset;
+  SMLoc Start = getTok().getLoc();
+  if (Parser.parseAbsoluteExpression(Offset))
+    return;
+  if (!isUInt<32>(Offset)) {
+    Error(Start, "invalid structure offset");
+    return;
+  }
+  if (Parser.parseEOL())
+    return;
+
+  while (true) {
+    if (parseOptionalToken(AsmToken::EndOfStatement))
+      continue;
+    // Preprocessed .s files may have line markers between fields.
+    if (getTok().is(AsmToken::HashDirective)) {
+      Parser.eatToEndOfStatement();
+      continue;
+    }
+    if (!getTok().is(AsmToken::Identifier))
+      return;
+    StringRef Name = getTok().getString();
+    SMLoc Loc = getTok().getLoc();
+    if (getLexer().peekTok().is(AsmToken::Colon)) {
+      MCSymbol *Sym = getContext().getOrCreateSymbol(Name);
+      if (!Sym->isUndefined() || Sym->isVariable()) {
+        Error(Loc, "structure field already defined");
+        return;
+      }
+      Parser.Lex();
+      Parser.Lex();
+      getStreamer().emitAssignment(
+          Sym, MCConstantExpr::create(Offset, getContext()));
+      continue;
+    }
+    if (Name != ".space" && Name != ".align")
+      return;
+    Parser.Lex();
+    int64_t Size;
+    if (Parser.parseAbsoluteExpression(Size))
+      return;
+    if (Name == ".align") {
+      if (!isUInt<5>(Size)) {
+        Error(Loc, "invalid structure alignment");
+        return;
+      }
+      Offset = alignTo(Offset, 1ULL << Size);
+    } else {
+      if (!isUInt<32>(Size)) {
+        Error(Loc, "invalid structure field size");
+        return;
+      }
+      Offset += Size;
+    }
+    if (!isUInt<32>(Offset)) {
+      Error(Loc, "structure offset overflow");
+      return;
+    }
+    if (Parser.parseEOL())
+      return;
+  }
+}
+
+// PASM declares executable sections with "rcxN", where N is the log2
+// alignment. Leave ordinary COFF .section syntax to COFFAsmParser.
+bool PPCAsmParser::parsePASMSection(bool DeclareOnly) {
+  AsmToken Lookahead[2];
+  if (!getTok().is(AsmToken::Identifier) ||
+      getLexer().peekTokens(Lookahead) != 2 ||
+      !Lookahead[0].is(AsmToken::Comma) || !Lookahead[1].is(AsmToken::String))
+    return true;
+  StringRef Flags = Lookahead[1].getStringContents();
+  if (!Flags.consume_front("rcx"))
+    return true;
+  unsigned LogAlign;
+  if (Flags.getAsInteger(10, LogAlign) || LogAlign > 13) {
+    Error(Lookahead[1].getLoc(), "invalid PASM section alignment");
+    return false;
+  }
+  StringRef Name = getTok().getIdentifier();
+  getParser().Lex();
+  getParser().Lex();
+  getParser().Lex();
+  if (getParser().parseEOL())
+    return false;
+  MCSectionCOFF *Section = getContext().getCOFFSection(
+      Name, COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_READ |
+                COFF::IMAGE_SCN_MEM_EXECUTE);
+  Section->ensureMinAlignment(Align(1ULL << LogAlign));
+  if (!DeclareOnly)
+    getStreamer().switchSection(Section);
+  return false;
+}
+
 /// Parses the PPC specific directives
 bool PPCAsmParser::ParseDirective(AsmToken DirectiveID) {
   StringRef IDVal = DirectiveID.getIdentifier();
-  if (IDVal == ".word")
+  bool IsCOFF = getSTI().getTargetTriple().isOSBinFormatCOFF();
+  if (IsCOFF && (IDVal == ".section" || IDVal == ".new_section"))
+    return parsePASMSection(IDVal == ".new_section");
+  if (IsCOFF && IDVal == ".struct")
+    parseDirectiveStruct();
+  else if (IsCOFF && (IDVal == ".pdata" || IDVal == ".rdata")) {
+    if (!getParser().parseEOL()) {
+      const auto *MOFI = getContext().getObjectFileInfo();
+      getStreamer().switchSection(IDVal == ".pdata"
+                                      ? MOFI->getPDataSection()
+                                      : MOFI->getReadOnlySection());
+    }
+  } else if (IDVal == ".word")
     parseDirectiveWord(2, DirectiveID);
   else if (IDVal == ".llong")
     parseDirectiveWord(8, DirectiveID);
