@@ -1867,7 +1867,8 @@ bool PPCAsmParser::ParseDirective(AsmToken DirectiveID) {
                                       : MOFI->getReadOnlySection());
     }
   } else if (IDVal == ".word")
-    parseDirectiveWord(2, DirectiveID);
+    // NT PASM uses 32-bit words for service table pointers and counts.
+    parseDirectiveWord(IsCOFF ? 4 : 2, DirectiveID);
   else if (IDVal == ".llong")
     parseDirectiveWord(8, DirectiveID);
   else if (IDVal == ".tc")
