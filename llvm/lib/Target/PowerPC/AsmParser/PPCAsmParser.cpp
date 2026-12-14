@@ -1849,9 +1849,19 @@ bool PPCAsmParser::ParseDirective(AsmToken DirectiveID) {
     return parsePASMSection(IDVal == ".new_section");
   if (IsCOFF && IDVal == ".struct")
     parseDirectiveStruct();
-  else if (IsCOFF && (IDVal == ".pdata" || IDVal == ".rdata")) {
-    if (!getParser().parseEOL()) {
-      const auto *MOFI = getContext().getObjectFileInfo();
+  else if (IsCOFF &&
+           (IDVal == ".pdata" || IDVal == ".rdata" || IDVal == ".reldata")) {
+    if (getParser().parseEOL())
+      return false;
+    const auto *MOFI = getContext().getObjectFileInfo();
+    if (IDVal == ".reldata") {
+      // PASM uses a separate writable section for NT service descriptors.
+      MCSectionCOFF *Section = getContext().getCOFFSection(
+          IDVal, COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+                     COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE);
+      Section->ensureMinAlignment(Align(8));
+      getStreamer().switchSection(Section);
+    } else {
       getStreamer().switchSection(IDVal == ".pdata"
                                       ? MOFI->getPDataSection()
                                       : MOFI->getReadOnlySection());

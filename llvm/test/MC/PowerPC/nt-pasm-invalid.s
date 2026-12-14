@@ -13,9 +13,13 @@ lwz r.3, [bad]item(r.toc)
 # CHECK: error: structure offset overflow
 .struct 0xffffffff
 .space 1
+# CHECK: error: expected newline
+.reldata 1
 # ELF: :[[@LINE+2]]:1: error: unknown directive
 # ELF-NEXT: .rdata
 .rdata
+# CHECK: error: expected newline
+.reldata 1
 # ELF: error: invalid operand for instruction
 # ELF-NEXT: li r.3, 1
 li r.3, 1
