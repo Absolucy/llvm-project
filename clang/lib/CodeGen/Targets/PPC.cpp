@@ -1125,8 +1125,12 @@ CharUnits WindowsPPC32ABIInfo::getParamTypeAlignment(QualType Ty) const {
   if (Ty->isVectorType() || isRecordWithSIMDVectorType(getContext(), Ty))
     return CharUnits::fromQuantity(16);
 
-  CharUnits TyAlign = getContext().getTypeAlignInChars(Ty);
-  if (TyAlign >= CharUnits::fromQuantity(8))
+  // Windows NT PowerPC aligns arguments >= 8 bytes to 8 bytes in registers and
+  // the parameter save area even when their natural alignment is 4 (e.g., SIZEL
+  // or POINT), matching MSVC and CRT stdarg.h _ALIGNIT.
+  auto TypeInfo = getContext().getTypeInfoInChars(Ty);
+  if (TypeInfo.Width >= CharUnits::fromQuantity(8) ||
+      TypeInfo.Align >= CharUnits::fromQuantity(8))
     return CharUnits::fromQuantity(8);
   return CharUnits::fromQuantity(4);
 }

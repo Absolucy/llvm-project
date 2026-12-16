@@ -3,6 +3,8 @@
 ; RUN: llvm-readobj --file-header --sections --relocations --symbols %t.obj | FileCheck %s --check-prefix=OBJ
 
 %struct.LargeInt = type { i64 }
+%struct.Sizel = type { i32, i32 }
+%struct.S12 = type { i32, i32, i32 }
 
 @g_var = global i32 42, align 4
 @g_imp = external dllimport global i32, align 4
@@ -10,6 +12,8 @@
 declare dllimport void @ImpFn(i32)
 declare i32 @ExtFn(i32, i64)
 declare void @TakeLarge(i32, ptr byval(%struct.LargeInt) align 8, i32)
+declare void @TakeSizel(i32, ptr byval(%struct.Sizel) align 4, i32)
+declare void @TakeS12(i32, ptr byval(%struct.S12) align 8, i32)
 
 define internal i32 @LocalHelper(i32 %x) {
 entry:
@@ -61,6 +65,34 @@ entry:
   ret double %res
 }
 
+; Verify 8-byte 4-byte-aligned byval (e.g., SIZEL/POINT) skips r4 -> r5:r6,
+; with trailing i32 in r7.
+define i32 @CallSizel(i32 %a, ptr %p, i32 %fmt) {
+entry:
+  call void @TakeSizel(i32 %a, ptr byval(%struct.Sizel) align 4 %p, i32 %fmt)
+  ret i32 0
+}
+
+; Verify 12-byte byval skips r4 -> r5:r6:r7 and places trailing i32 in r8
+; (not r9), matching _ALIGNIT + _INTSIZEOF.
+define i32 @SumS12(i32 %a, ptr byval(%struct.S12) align 8 %s, i32 %tail) {
+entry:
+  %p0 = getelementptr inbounds %struct.S12, ptr %s, i32 0, i32 0
+  %v0 = load i32, ptr %p0, align 4
+  %p2 = getelementptr inbounds %struct.S12, ptr %s, i32 0, i32 2
+  %v2 = load i32, ptr %p2, align 4
+  %t1 = add i32 %a, %v0
+  %t2 = add i32 %t1, %v2
+  %t3 = add i32 %t2, %tail
+  ret i32 %t3
+}
+
+define void @CallS12(i32 %a, ptr %p, i32 %tail) {
+entry:
+  call void @TakeS12(i32 %a, ptr byval(%struct.S12) align 8 %p, i32 %tail)
+  ret void
+}
+
 ; Verify misaligned multi-byte loads/stores are NOT emitted on Windows NT PPC
 ; (32-bit PowerPC MSR_LE=1 traps with an Alignment Exception on unaligned
 ; halfword/word accesses).
@@ -110,6 +142,30 @@ entry:
 ; ASM: addc 3, 3, 5
 ; ASM: addze 4, 6
 ; ASM: blr
+
+; ASM-LABEL: ..CallSizel:
+; ASM-DAG: mr 7, 5
+; ASM-DAG: lwz 5, 0(4)
+; ASM-DAG: lwz 6, 4(4)
+; ASM: bl ..TakeSizel
+; ASM-NEXT: nop
+
+; ASM-LABEL: ..SumS12:
+; ASM-DAG: add 3, 3, 5
+; ASM-DAG: add 3, 3, 7
+; ASM-DAG: add 3, 3, 8
+; ASM-DAG: stw 5, 32(1)
+; ASM-DAG: stw 6, 36(1)
+; ASM-DAG: stw 7, 40(1)
+; ASM: blr
+
+; ASM-LABEL: ..CallS12:
+; ASM-DAG: mr 8, 5
+; ASM-DAG: lwz 5, 0(4)
+; ASM-DAG: lwz 6, 4(4)
+; ASM-DAG: lwz 7, 8(4)
+; ASM: bl ..TakeS12
+; ASM-NEXT: nop
 
 ; ASM-LABEL: ..StoreUnalignedBytes:
 ; ASM-NOT: stw

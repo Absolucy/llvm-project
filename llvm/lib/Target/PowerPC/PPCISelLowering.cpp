@@ -6883,7 +6883,13 @@ static bool CC_AIX(unsigned ValNo, MVT ValVT, MVT LocVT,
                          "16 are not supported.");
 
     const unsigned ByValSize = ArgFlags.getByValSize();
-    const Align ObjAlign = ByValAlign > PtrAlign ? ByValAlign : PtrAlign;
+    Align ObjAlign = ByValAlign > PtrAlign ? ByValAlign : PtrAlign;
+    // Windows NT PowerPC aligns any byval aggregate >= 8 bytes to an 8-byte
+    // boundary in registers/PSA (matching MSVC and CRT stdarg.h _ALIGNIT),
+    // while advancing by 4-byte-rounded size (_INTSIZEOF) so 9..12-byte
+    // structs do not consume an extra trailing register.
+    if (Subtarget.isWinNTABI() && ByValSize >= 8 && ObjAlign < Align(8))
+      ObjAlign = Align(8);
 
     // An empty aggregate parameter takes up no storage and no registers,
     // but needs a MemLoc for a stack slot for the formal arguments side.
@@ -6906,7 +6912,9 @@ static bool CC_AIX(unsigned ValNo, MVT ValVT, MVT LocVT,
       NextReg = State.getFirstUnallocated(GPRs);
     }
 
-    const unsigned StackSize = alignTo(ByValSize, ObjAlign);
+    const unsigned StackSize =
+        Subtarget.isWinNTABI() ? alignTo(ByValSize, PtrAlign)
+                               : alignTo(ByValSize, ObjAlign);
     unsigned Offset = State.AllocateStack(StackSize, ObjAlign);
     for (const unsigned E = Offset + StackSize; Offset < E; Offset += PtrSize) {
       if (MCRegister Reg = State.AllocateReg(GPRs))

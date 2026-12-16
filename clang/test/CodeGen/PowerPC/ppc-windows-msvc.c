@@ -32,9 +32,42 @@ LARGE_INTEGER __stdcall RetLarge(int x) {
   return li;
 }
 
+typedef struct {
+  long cx;
+  long cy;
+} SIZEL;
+
+typedef struct {
+  int a;
+  int b;
+  int c;
+} S12;
+
+typedef struct {
+  short x;
+  short y;
+} COORD;
+
 // IR-LABEL: define dso_local i64 @PassLarge(i32 noundef %a, ptr noundef byval(%union.LARGE_INTEGER) align 8 %li)
 long long PassLarge(int a, LARGE_INTEGER li) {
   return li.QuadPart + a;
+}
+
+// 4-byte-aligned structs >= 8 bytes must still use align 8 in the PSA/GPRs.
+// IR-LABEL: define dso_local i32 @PassSizel(i32 noundef %a, ptr noundef byval(%struct.SIZEL) align 8 %sz, i32 noundef %fmt)
+int PassSizel(int a, SIZEL sz, int fmt) {
+  return a + (int)sz.cx + (int)sz.cy + fmt;
+}
+
+// IR-LABEL: define dso_local i32 @PassS12(i32 noundef %a, ptr noundef byval(%struct.S12) align 8 %s, i32 noundef %tail)
+int PassS12(int a, S12 s, int tail) {
+  return a + s.a + s.b + s.c + tail;
+}
+
+// Structs < 8 bytes stay 4-byte aligned.
+// IR-LABEL: define dso_local i32 @PassCoord(i32 noundef %a, ptr noundef byval(%struct.COORD) align 4 %c)
+int PassCoord(int a, COORD c) {
+  return a + c.x + c.y;
 }
 
 // IR-LABEL: define dso_local i64 @VarArgI64(i32 noundef %n, ...)
