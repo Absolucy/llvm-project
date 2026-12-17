@@ -4911,13 +4911,32 @@ def isAIX : RuntimeLibcallAvailability<(all_of IsOSAIX)>;
 def isNotAIX : RuntimeLibcallAvailability<(not IsOSAIX)>;
 def isPPC32_AIX : RuntimeLibcallAvailability<(all_of IsPPC32, IsOSAIX)>;
 def isPPC64_AIX : RuntimeLibcallAvailability<(all_of IsPPC64, IsOSAIX)>;
+def isPPC32_WindowsMSVC
+    : RuntimeLibcallAvailability<(all_of IsPPC32, IsWindowsMSVCEnv)>;
+def isPPC_NotWindowsMSVC
+    : RuntimeLibcallAvailability<(any_of (not IsPPC32), (not IsWindowsMSVCEnv))>;
+
+defset list<RuntimeLibcallImpl> PPCWindowsDivRemLibcalls = {
+  def __i64div : RuntimeLibcallImpl<SDIV_I64>;
+  def __u64div : RuntimeLibcallImpl<UDIV_I64>;
+  def __i64rem : RuntimeLibcallImpl<SREM_I64>;
+  def __u64rem : RuntimeLibcallImpl<UREM_I64>;
+}
+
+defvar PPCWindowsDivRemLibcallOverrides = [
+  __divdi3, __udivdi3, __moddi3, __umoddi3
+];
 
 def AIX32Calls : LibcallImpls<(add PPC32AIXCallList), isPPC32_AIX>;
 def AIX64Calls : LibcallImpls<(add PPC64AIXCallList), isPPC64_AIX>;
 
 def PPCF128CompilerRt
     : LibcallLibrary<"compiler-rt",
-                     (add PPCRuntimeLibcalls, CompilerRtLibgccImpls_ppcf128), isPPC>;
+                     (add PPCRuntimeLibcalls, CompilerRtLibgccImpls_ppcf128,
+                          LibcallImpls<(add PPCWindowsDivRemLibcalls),
+                                       isPPC32_WindowsMSVC>,
+                          LibcallImpls<(add PPCWindowsDivRemLibcallOverrides),
+                                       isPPC_NotWindowsMSVC>), isPPC>;
 
 // PPC's libc extras. AIX has no memcpy, so it is excluded from the
 // generic libc and re-added here for other OSes.
@@ -4956,7 +4975,8 @@ def PPCSystemLibrary
                            ["compiler-rt", "libatomic", "llvm-client-runtime",
                             "libc", "libm", "unwind", "clang_rt.asan"]>;
 
-def : LibraryExclusion<"compiler-rt", isPPC, PPCReplacedCompilerRtF128>;
+def : LibraryExclusion<"compiler-rt", isPPC,
+  !listconcat(PPCReplacedCompilerRtF128, PPCWindowsDivRemLibcallOverrides)>;
 def : LibraryExclusion<"libc", isPPC, [memcpy]>;
 
 //===----------------------------------------------------------------------===//
