@@ -49,6 +49,7 @@ public:
 
 protected:
   void addIRPasses(PassManagerWrapper &PMW) override;
+  void addCodeGenPrepare(PassManagerWrapper &PMW) override;
   void addPreISel(PassManagerWrapper &PMW) override;
   Error addInstSelector(PassManagerWrapper &PMW) override;
 
@@ -111,6 +112,18 @@ void PPCCodeGenPassBuilder::addIRPasses(PassManagerWrapper &PMW) {
   Base::addIRPasses(PMW);
 }
 
+void PPCCodeGenPassBuilder::addCodeGenPrepare(PassManagerWrapper &PMW) {
+  Base::addCodeGenPrepare(PMW);
+
+  const PPCOptions &CLOpts = getTM().getCLOpts();
+  if (CLOpts.instr_form_prep && getOptLevel() != CodeGenOptLevel::None) {
+    // TODO(XFabian): Add PPCLoopInstrFormPrepPass
+  }
+
+  if (CLOpts.ctr_loops && getOptLevel() != CodeGenOptLevel::None)
+    addFunctionPass(HardwareLoopsPass(), PMW);
+}
+
 void PPCCodeGenPassBuilder::addPreISel(PassManagerWrapper &PMW) {
   const PPCOptions &CLOpts = getTM().getCLOpts();
 
@@ -126,13 +139,6 @@ void PPCCodeGenPassBuilder::addPreISel(PassManagerWrapper &PMW) {
     GMOptions.MergeConstAggressive = true;
     addModulePass(GlobalMergePass(&getTM(), GMOptions), PMW);
   }
-
-  if (CLOpts.instr_form_prep && getOptLevel() != CodeGenOptLevel::None) {
-    // TODO(XFabian): Add PPCLoopInstrFormPrepPass
-  }
-
-  if (CLOpts.ctr_loops && getOptLevel() != CodeGenOptLevel::None)
-    addFunctionPass(HardwareLoopsPass(), PMW);
 }
 
 Error PPCCodeGenPassBuilder::addInstSelector(PassManagerWrapper &PMW) {

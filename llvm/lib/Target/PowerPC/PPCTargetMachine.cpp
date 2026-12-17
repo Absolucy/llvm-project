@@ -347,6 +347,7 @@ public:
   }
 
   void addIRPasses() override;
+  void addCodeGenPrepare() override;
   bool addPreISel() override;
   bool addILPOpts() override;
   bool addInstSelector() override;
@@ -404,18 +405,24 @@ void PPCPassConfig::addIRPasses() {
   TargetPassConfig::addIRPasses();
 }
 
+void PPCPassConfig::addCodeGenPrepare() {
+  TargetPassConfig::addCodeGenPrepare();
+
+  // Run loop passes that require LCSSA before addPassesToHandleExceptions()
+  // so WinEHPrepare can demote any LCSSA PHIs placed on EH funclet pads.
+  if (CLOpts.instr_form_prep && getOptLevel() != CodeGenOptLevel::None)
+    addPass(createPPCLoopInstrFormPrepPass(getPPCTargetMachine()));
+
+  if (CLOpts.ctr_loops && getOptLevel() != CodeGenOptLevel::None)
+    addPass(createHardwareLoopsLegacyPass());
+}
+
 bool PPCPassConfig::addPreISel() {
   // The GlobalMerge pass is intended to be on by default on AIX.
   // Specifying the command line option overrides the AIX default.
   if (valueOr(CLOpts.global_merge, getOptLevel() != CodeGenOptLevel::None))
     addPass(createGlobalMergePass(TM, CLOpts.global_merge_max_offset, false,
                                   false, true, true));
-
-  if (CLOpts.instr_form_prep && getOptLevel() != CodeGenOptLevel::None)
-    addPass(createPPCLoopInstrFormPrepPass(getPPCTargetMachine()));
-
-  if (CLOpts.ctr_loops && getOptLevel() != CodeGenOptLevel::None)
-    addPass(createHardwareLoopsLegacyPass());
 
   return false;
 }
