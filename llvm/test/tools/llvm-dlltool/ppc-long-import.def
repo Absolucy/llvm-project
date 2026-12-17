@@ -1,0 +1,37 @@
+; RUN: llvm-dlltool -m ppc --input-def %s --output-lib %t.lib
+; RUN: llvm-dlltool -I %t.lib | FileCheck %s --check-prefix=IDENT
+; RUN: llvm-nm --print-armap %t.lib | FileCheck %s --check-prefix=SYMTAB
+; RUN: llvm-readobj --sections --relocations --symbols %t.lib | FileCheck %s --check-prefix=COFF
+
+LIBRARY test.dll
+EXPORTS
+FuncA
+FuncAlias == FuncA
+OrdFunc @5 NONAME
+DataVar DATA
+ConstVar CONSTANT
+
+; IDENT: test.dll
+; IDENT-NOT: {{.}}
+
+; SYMTAB: Archive map
+; SYMTAB-DAG: ..FuncA in test.dll
+; SYMTAB-DAG: FuncA in test.dll
+; SYMTAB-DAG: __imp_FuncA in test.dll
+; SYMTAB-DAG: ..FuncAlias in test.dll
+; SYMTAB-DAG: FuncAlias in test.dll
+; SYMTAB-DAG: __imp_FuncAlias in test.dll
+; SYMTAB-DAG: ..OrdFunc in test.dll
+; SYMTAB-DAG: OrdFunc in test.dll
+; SYMTAB-DAG: __imp_OrdFunc in test.dll
+; SYMTAB-DAG: __imp_DataVar in test.dll
+; SYMTAB-DAG: __imp_ConstVar in test.dll
+; SYMTAB-DAG: ConstVar in test.dll
+; SYMTAB-NOT: ..DataVar in test.dll
+; SYMTAB-NOT: ..ConstVar in test.dll
+
+; COFF: Format: COFF-PowerPC
+; COFF: 0x0 IMAGE_REL_PPC_TOCREL16 __imp_FuncA
+; COFF: 0x80410004 IMAGE_REL_PPC_IMGLUE ..FuncA
+; COFF: 0x0 IMAGE_REL_PPC_ADDR32 ..FuncA
+; COFF: 0x4 IMAGE_REL_PPC_ADDR32 .toc

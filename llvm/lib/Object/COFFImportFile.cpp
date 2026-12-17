@@ -257,6 +257,13 @@ public:
                                      StringRef ExportName,
                                      MachineTypes Machine);
 
+  // Create a PowerPC long-form COFF import member carrying the NT PPC glue
+  // thunk (..Sym), unwind .pdata with IMAGE_REL_PPC_IMGLUE, 8-byte function
+  // descriptor (Sym), and .idata$5/$4/$6 COMDAT sections.
+  NewArchiveMember createPowerPCImport(StringRef Sym, uint16_t Ordinal,
+                                       ImportType Type, ImportNameType NameType,
+                                       StringRef ExportName);
+
   // Create a weak external file which is described in PE/COFF Aux Format 3.
   NewArchiveMember createWeakExternal(StringRef Sym, StringRef Weak, bool Imp,
                                       MachineTypes Machine);
@@ -580,6 +587,271 @@ ObjectFactory::createShortImport(StringRef Sym, uint16_t Ordinal,
   return {MemoryBufferRef(StringRef(Buf, Size), ImportName)};
 }
 
+NewArchiveMember ObjectFactory::createPowerPCImport(StringRef Sym,
+                                                    uint16_t Ordinal,
+                                                    ImportType ImportType,
+                                                    ImportNameType NameType,
+                                                    StringRef ExportName) {
+  struct SectionBuf {
+    char Name[COFF::NameSize];
+    uint32_t Characteristics;
+    std::vector<uint8_t> Data;
+    std::vector<coff_relocation> Relocs;
+  };
+
+  SmallVector<SectionBuf, 6> Sections;
+  std::vector<coff_symbol16> Symbols;
+  std::vector<std::string> Strings;
+  uint32_t StringOffset = sizeof(uint32_t);
+
+  auto setSymName = [&](coff_symbol16 &S, StringRef Name) {
+    memset(S.Name.ShortName, 0, COFF::NameSize);
+    if (Name.size() <= COFF::NameSize) {
+      memcpy(S.Name.ShortName, Name.data(), Name.size());
+    } else {
+      S.Name.Offset.Zeroes = 0;
+      S.Name.Offset.Offset = StringOffset;
+      Strings.push_back(Name.str());
+      StringOffset += Name.size() + 1;
+    }
+  };
+
+  auto addSectionSym = [&](StringRef Name, uint16_t SecNum, uint32_t Length,
+                           uint16_t NumRelocs, uint16_t AssocSec,
+                           uint8_t Selection) -> uint32_t {
+    uint32_t Idx = Symbols.size();
+    coff_symbol16 S{};
+    setSymName(S, Name);
+    S.SectionNumber = SecNum;
+    S.StorageClass = IMAGE_SYM_CLASS_STATIC;
+    S.NumberOfAuxSymbols = 1;
+    Symbols.push_back(S);
+
+    coff_aux_section_definition Aux{};
+    Aux.Length = Length;
+    Aux.NumberOfRelocations = NumRelocs;
+    Aux.NumberLowPart = AssocSec;
+    Aux.Selection = Selection;
+    coff_symbol16 AuxRaw{};
+    static_assert(sizeof(AuxRaw) == sizeof(Aux), "aux symbol size mismatch");
+    memcpy(&AuxRaw, &Aux, sizeof(Aux));
+    Symbols.push_back(AuxRaw);
+    return Idx;
+  };
+
+  auto addExtSym = [&](StringRef Name, uint16_t SecNum,
+                       bool IsFunction = false) -> uint32_t {
+    uint32_t Idx = Symbols.size();
+    coff_symbol16 S{};
+    setSymName(S, Name);
+    S.SectionNumber = SecNum;
+    S.Type = IsFunction ? (IMAGE_SYM_DTYPE_FUNCTION << SCT_COMPLEX_TYPE_SHIFT)
+                        : 0;
+    S.StorageClass = IMAGE_SYM_CLASS_EXTERNAL;
+    Symbols.push_back(S);
+    return Idx;
+  };
+
+  auto addSection = [&](StringRef Name, uint32_t Chars) -> SectionBuf & {
+    Sections.emplace_back();
+    SectionBuf &Sec = Sections.back();
+    memset(Sec.Name, 0, COFF::NameSize);
+    memcpy(Sec.Name, Name.data(), std::min(Name.size(), size_t(COFF::NameSize)));
+    Sec.Characteristics = Chars;
+    return Sec;
+  };
+
+  bool HasName = (NameType != IMPORT_ORDINAL);
+  std::vector<uint8_t> Idata6Data;
+  if (HasName) {
+    StringRef HintName = (NameType == IMPORT_NAME_EXPORTAS)
+                             ? ExportName
+                             : applyNameType(NameType, Sym);
+    append(Idata6Data, u16(Ordinal));
+    Idata6Data.insert(Idata6Data.end(), HintName.begin(), HintName.end());
+    Idata6Data.push_back(0);
+    if (Idata6Data.size() & 1)
+      Idata6Data.push_back(0);
+  }
+  uint32_t IdataSlotVal = HasName ? 0u : (0x80000000u | Ordinal);
+  uint16_t IdataRelocCount = HasName ? 1 : 0;
+  std::string ImpName = ("__imp_" + Sym).str();
+
+  const uint32_t IdataRW = IMAGE_SCN_ALIGN_4BYTES |
+                           IMAGE_SCN_CNT_INITIALIZED_DATA |
+                           IMAGE_SCN_LNK_COMDAT | IMAGE_SCN_MEM_READ |
+                           IMAGE_SCN_MEM_WRITE;
+  const uint32_t Idata6RW = IMAGE_SCN_ALIGN_2BYTES |
+                            IMAGE_SCN_CNT_INITIALIZED_DATA |
+                            IMAGE_SCN_LNK_COMDAT | IMAGE_SCN_MEM_READ |
+                            IMAGE_SCN_MEM_WRITE;
+
+  if (ImportType == IMPORT_CODE) {
+    std::string CodeName = (".." + Sym).str();
+    addSectionSym(".text", 1, 24, 1, 0, IMAGE_COMDAT_SELECT_NODUPLICATES);
+    uint32_t CodeSymIdx = addExtSym(CodeName, 1, /*IsFunction=*/true);
+    addSectionSym(".pdata", 2, 20, 4, 1, IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+    addSectionSym(".rdata", 3, 8, 2, 0, IMAGE_COMDAT_SELECT_NODUPLICATES);
+    addExtSym(Sym, 3);
+    addSectionSym(".idata$5", 4, 4, IdataRelocCount, 0,
+                  IMAGE_COMDAT_SELECT_NODUPLICATES);
+    uint32_t ImpSymIdx = addExtSym(ImpName, 4);
+    addSectionSym(".idata$4", 5, 4, IdataRelocCount, 4,
+                  IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+    uint32_t Idata6SymIdx = 0;
+    if (HasName)
+      Idata6SymIdx = addSectionSym(".idata$6", 6, Idata6Data.size(), 0, 4,
+                                   IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+    uint32_t TocSymIdx = addExtSym(".toc", 0);
+    addExtSym(ImportDescriptorSymbolName, 0);
+
+    // .text: 6-instruction NT PowerPC cross-DLL import glue thunk.
+    SectionBuf &Text = addSection(".text", IMAGE_SCN_ALIGN_4BYTES |
+                                               IMAGE_SCN_CNT_CODE |
+                                               IMAGE_SCN_LNK_COMDAT |
+                                               IMAGE_SCN_MEM_EXECUTE |
+                                               IMAGE_SCN_MEM_READ);
+    const u32 GlueCode[6] = {
+        u32(0x81620000), // lwz   r11, __imp_Sym(r2)
+        u32(0x818b0000), // lwz   r12, 0(r11)
+        u32(0x90410004), // stw   r2, 4(r1)
+        u32(0x7d8903a6), // mtctr r12
+        u32(0x804b0004), // lwz   r2, 4(r11)
+        u32(0x4e800420), // bctr
+    };
+    append(Text.Data, GlueCode);
+    Text.Relocs.push_back(
+        {u32(0), u32(ImpSymIdx),
+         u16(IMAGE_REL_PPC_TOCREL16 | IMAGE_REL_PPC_TOCDEFN)});
+
+    // .pdata: glue unwind record (HandlerData=3, PrologEndAddress=+0x0d) plus
+    // IMAGE_REL_PPC_IMGLUE carrying the caller TOC restore instruction.
+    SectionBuf &Pdata = addSection(".pdata", IMAGE_SCN_ALIGN_4BYTES |
+                                                 IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                                 IMAGE_SCN_LNK_COMDAT |
+                                                 IMAGE_SCN_MEM_READ);
+    const u32 PdataWords[5] = {u32(0), u32(0x18), u32(0), u32(3), u32(0x0d)};
+    append(Pdata.Data, PdataWords);
+    Pdata.Relocs.push_back(
+        {u32(0x80410004), u32(CodeSymIdx), u16(IMAGE_REL_PPC_IMGLUE)});
+    Pdata.Relocs.push_back(
+        {u32(0x00), u32(CodeSymIdx), u16(IMAGE_REL_PPC_ADDR32)});
+    Pdata.Relocs.push_back(
+        {u32(0x04), u32(CodeSymIdx), u16(IMAGE_REL_PPC_ADDR32)});
+    Pdata.Relocs.push_back(
+        {u32(0x10), u32(CodeSymIdx), u16(IMAGE_REL_PPC_ADDR32)});
+
+    // .rdata: 8-byte {..Sym, .toc} function descriptor.
+    SectionBuf &Rdata = addSection(".rdata", IMAGE_SCN_ALIGN_8BYTES |
+                                                 IMAGE_SCN_CNT_INITIALIZED_DATA |
+                                                 IMAGE_SCN_LNK_COMDAT |
+                                                 IMAGE_SCN_MEM_READ);
+    const u32 DescWords[2] = {u32(0), u32(0)};
+    append(Rdata.Data, DescWords);
+    Rdata.Relocs.push_back(
+        {u32(0x00), u32(CodeSymIdx), u16(IMAGE_REL_PPC_ADDR32)});
+    Rdata.Relocs.push_back(
+        {u32(0x04), u32(TocSymIdx), u16(IMAGE_REL_PPC_ADDR32)});
+
+    SectionBuf &Idata5 = addSection(".idata$5", IdataRW);
+    append(Idata5.Data, u32(IdataSlotVal));
+    if (HasName)
+      Idata5.Relocs.push_back(
+          {u32(0), u32(Idata6SymIdx), u16(IMAGE_REL_PPC_ADDR32NB)});
+
+    SectionBuf &Idata4 = addSection(".idata$4", IdataRW);
+    append(Idata4.Data, u32(IdataSlotVal));
+    if (HasName)
+      Idata4.Relocs.push_back(
+          {u32(0), u32(Idata6SymIdx), u16(IMAGE_REL_PPC_ADDR32NB)});
+
+    if (HasName) {
+      SectionBuf &Idata6 = addSection(".idata$6", Idata6RW);
+      Idata6.Data = std::move(Idata6Data);
+    }
+  } else {
+    addSectionSym(".idata$5", 1, 4, IdataRelocCount, 0,
+                  IMAGE_COMDAT_SELECT_NODUPLICATES);
+    addExtSym(ImpName, 1);
+    if (ImportType == IMPORT_CONST)
+      addExtSym(Sym, 1);
+    addSectionSym(".idata$4", 2, 4, IdataRelocCount, 1,
+                  IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+    uint32_t Idata6SymIdx = 0;
+    if (HasName)
+      Idata6SymIdx = addSectionSym(".idata$6", 3, Idata6Data.size(), 0, 1,
+                                   IMAGE_COMDAT_SELECT_ASSOCIATIVE);
+    addExtSym(ImportDescriptorSymbolName, 0);
+
+    SectionBuf &Idata5 = addSection(".idata$5", IdataRW);
+    append(Idata5.Data, u32(IdataSlotVal));
+    if (HasName)
+      Idata5.Relocs.push_back(
+          {u32(0), u32(Idata6SymIdx), u16(IMAGE_REL_PPC_ADDR32NB)});
+
+    SectionBuf &Idata4 = addSection(".idata$4", IdataRW);
+    append(Idata4.Data, u32(IdataSlotVal));
+    if (HasName)
+      Idata4.Relocs.push_back(
+          {u32(0), u32(Idata6SymIdx), u16(IMAGE_REL_PPC_ADDR32NB)});
+
+    if (HasName) {
+      SectionBuf &Idata6 = addSection(".idata$6", Idata6RW);
+      Idata6.Data = std::move(Idata6Data);
+    }
+  }
+
+  uint32_t RawOff =
+      sizeof(coff_file_header) + Sections.size() * sizeof(coff_section);
+  SmallVector<coff_section, 6> SectionHeaders;
+  SectionHeaders.reserve(Sections.size());
+  for (const SectionBuf &Sec : Sections) {
+    coff_section H{};
+    memcpy(H.Name, Sec.Name, COFF::NameSize);
+    H.SizeOfRawData = Sec.Data.size();
+    H.PointerToRawData = RawOff;
+    RawOff += Sec.Data.size();
+    if (!Sec.Relocs.empty()) {
+      H.PointerToRelocations = RawOff;
+      H.NumberOfRelocations = Sec.Relocs.size();
+      RawOff += Sec.Relocs.size() * sizeof(coff_relocation);
+    }
+    H.Characteristics = Sec.Characteristics;
+    SectionHeaders.push_back(H);
+  }
+
+  std::vector<uint8_t> Buffer;
+  coff_file_header Header{
+      u16(IMAGE_FILE_MACHINE_POWERPC),
+      u16(Sections.size()),
+      u32(0),
+      u32(RawOff),
+      u32(Symbols.size()),
+      u16(0),
+      u16(IMAGE_FILE_32BIT_MACHINE),
+  };
+  append(Buffer, Header);
+  for (const coff_section &H : SectionHeaders)
+    append(Buffer, H);
+  for (const SectionBuf &Sec : Sections) {
+    Buffer.insert(Buffer.end(), Sec.Data.begin(), Sec.Data.end());
+    for (const coff_relocation &Rel : Sec.Relocs)
+      append(Buffer, Rel);
+  }
+  for (const coff_symbol16 &S : Symbols)
+    append(Buffer, S);
+
+  std::vector<std::string_view> StringViews;
+  StringViews.reserve(Strings.size());
+  for (const std::string &S : Strings)
+    StringViews.push_back(S);
+  writeStringTable(Buffer, StringViews);
+
+  char *Buf = Alloc.Allocate<char>(Buffer.size());
+  memcpy(Buf, Buffer.data(), Buffer.size());
+  return {MemoryBufferRef(StringRef(Buf, Buffer.size()), ImportName)};
+}
+
 NewArchiveMember ObjectFactory::createWeakExternal(StringRef Sym,
                                                    StringRef Weak, bool Imp,
                                                    MachineTypes Machine) {
@@ -775,8 +1047,12 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
       }
 
       RegularImports[applyNameType(NameType, Name)] = Name;
-      Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
-                                             NameType, ExportName, M));
+      if (M == IMAGE_FILE_MACHINE_POWERPC)
+        Members.push_back(OF.createPowerPCImport(Name, E.Ordinal, ImportType,
+                                                 NameType, ExportName));
+      else
+        Members.push_back(OF.createShortImport(Name, E.Ordinal, ImportType,
+                                               NameType, ExportName, M));
     }
     for (const auto &D : Renames) {
       auto It = RegularImports.find(D.Export->ImportName);
@@ -784,9 +1060,18 @@ Error writeImportLibrary(StringRef ImportName, StringRef Path,
         // We have a regular import entry for a symbol with the name we
         // want to reference; produce an alias pointing at that.
         StringRef Symbol = It->second;
-        if (D.ImpType == IMPORT_CODE)
+        if (D.ImpType == IMPORT_CODE) {
           Members.push_back(OF.createWeakExternal(Symbol, D.Name, false, M));
+          if (M == IMAGE_FILE_MACHINE_POWERPC)
+            Members.push_back(OF.createWeakExternal(
+                (".." + Symbol).str(), ".." + D.Name, false, M));
+        }
         Members.push_back(OF.createWeakExternal(Symbol, D.Name, true, M));
+      } else if (M == IMAGE_FILE_MACHINE_POWERPC) {
+        Members.push_back(OF.createPowerPCImport(D.Name, D.Export->Ordinal,
+                                                 D.ImpType,
+                                                 IMPORT_NAME_EXPORTAS,
+                                                 D.Export->ImportName));
       } else {
         Members.push_back(OF.createShortImport(D.Name, D.Export->Ordinal,
                                                D.ImpType, IMPORT_NAME_EXPORTAS,

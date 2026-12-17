@@ -1,28 +1,41 @@
 # RUN: split-file %s %t.dir
 # RUN: llvm-dlltool -m ppc -d %t.dir/imp.def -l %t.dir/imp.lib
+# RUN: llvm-lib /machine:ppc /def:%t.dir/imp.def /out:%t.dir/imp-lib.lib
 # RUN: yaml2obj %t.dir/main.yaml -o %t.dir/main.obj
 # RUN: lld-link /out:%t.dir/main.exe /machine:ppc /subsystem:console /entry:main /base:0x400000 %t.dir/main.obj %t.dir/imp.lib
+# RUN: lld-link /out:%t.dir/main-lib.exe /machine:ppc /subsystem:console /entry:main /base:0x400000 %t.dir/main.obj %t.dir/imp-lib.lib
 # RUN: lld-link /out:%t.dir/main-dbg.exe /pdb:%t.dir/main-dbg.pdb /debug /machine:ppc /subsystem:console /entry:main /base:0x400000 %t.dir/main.obj %t.dir/imp.lib
+# RUN: cmp %t.dir/main.exe %t.dir/main-lib.exe
 # RUN: llvm-readobj --file-headers --coff-imports %t.dir/main.exe | FileCheck %s --check-prefix=IMP
-# RUN: llvm-objdump -s %t.dir/main.exe | FileCheck %s --check-prefix=CODE
+# RUN: llvm-objdump -s -j .text -j .pdata %t.dir/main.exe | FileCheck %s --check-prefix=CODE
 
 # IMP: Machine: IMAGE_FILE_MACHINE_POWERPC (0x1F0)
 # IMP: Import {
 # IMP:   Name: helper.dll
-# IMP:   Symbol: ..extFn (0)
+# IMP:   Symbol: extFn (0)
+# IMP:   Symbol: extData (0)
+# IMP:   Symbol:  (7)
+# IMP:   Symbol: extConst (0)
 # IMP: }
 
-# Verify bl to synthesized ImportThunkChunkPPC (+0x0c) and IFGLUE patched nop -> lwz r2, 4(r1) (0x80410004),
-# followed by the 6-instruction PPC import glue thunk loading __imp_..extFn at -32768(r2) (0x81628000):
+# Verify bl to long-form PPC glue thunk (+0x0c) and IFGLUE patched nop -> lwz r2, 4(r1) (0x80410004),
+# followed by the 6-instruction PPC import glue thunk loading __imp_extFn from IAT via TOCDEFN,
+# plus the glue .pdata unwind entry (HandlerData=3, PrologEndAddress=..extFn+0x0d):
 # CODE: Contents of section .text:
 # CODE-NEXT: 401000 0d000048 04004180 2000804e 00806281
 # CODE-NEXT: 401010 00008b81 04004190 a603897d 04004b80
 # CODE-NEXT: 401020 2004804e
+# CODE: Contents of section .pdata:
+# CODE-NEXT: 403000 0c104000 24104000 00000000 03000000
+# CODE-NEXT: 403010 19104000
 
 #--- imp.def
 LIBRARY helper.dll
 EXPORTS
-  ..extFn
+  extFn
+  extOrd @7 NONAME
+  extData DATA
+  extConst CONSTANT
 
 #--- main.yaml
 --- !COFF
@@ -44,13 +57,25 @@ sections:
   - Name:            .rdata
     Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
     Alignment:       4
-    SectionData:     0000000000000000
+    SectionData:     000000000000000000000000000000000000000000000000
     Relocations:
       - VirtualAddress:  0x00
         SymbolName:      ..main
         Type:            0x0002
       - VirtualAddress:  0x04
         SymbolName:      .toc
+        Type:            0x0002
+      - VirtualAddress:  0x08
+        SymbolName:      extFn
+        Type:            0x0002
+      - VirtualAddress:  0x0c
+        SymbolName:      __imp_extOrd
+        Type:            0x0002
+      - VirtualAddress:  0x10
+        SymbolName:      __imp_extData
+        Type:            0x0002
+      - VirtualAddress:  0x14
+        SymbolName:      extConst
         Type:            0x0002
 symbols:
   - Name:            .text
@@ -78,6 +103,30 @@ symbols:
     ComplexType:     IMAGE_SYM_DTYPE_NULL
     StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
   - Name:            ..extFn
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            extFn
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __imp_extOrd
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            __imp_extData
+    Value:           0
+    SectionNumber:   0
+    SimpleType:      IMAGE_SYM_TYPE_NULL
+    ComplexType:     IMAGE_SYM_DTYPE_NULL
+    StorageClass:    IMAGE_SYM_CLASS_EXTERNAL
+  - Name:            extConst
     Value:           0
     SectionNumber:   0
     SimpleType:      IMAGE_SYM_TYPE_NULL

@@ -220,6 +220,13 @@ bool identifyImportName(const COFFObjectFile &Obj, StringRef ObjName,
     if (Name != TargetName)
       continue;
 
+    // Long-form MSVC import libraries put per-symbol hint/name entries in
+    // COMDAT .idata$6 sections; only the non-COMDAT import descriptor carries
+    // the DLL name.
+    if (IsMsStyleImplib &&
+        (Obj.getCOFFSection(S)->Characteristics & COFF::IMAGE_SCN_LNK_COMDAT))
+      continue;
+
     // GNU import libraries contain .idata$7 section in the per function
     // objects too, but they contain relocations.
     if (!IsMsStyleImplib && !S.relocations().empty())
@@ -306,7 +313,7 @@ int llvm::dlltoolDriverMain(llvm::ArrayRef<const char *> ArgsArr) {
     Table.printHelp(outs(), "llvm-dlltool [options] file...", "llvm-dlltool",
                     false);
     llvm::outs()
-        << "\nTARGETS: i386, i386:x86-64, arm, arm64, arm64ec, r4000\n";
+        << "\nTARGETS: i386, i386:x86-64, arm, arm64, arm64ec, r4000, ppc\n";
     return 1;
   }
 
