@@ -39,7 +39,9 @@ namespace {
 // A chunk for the import descriptor table.
 class HintNameChunk : public NonSectionChunk {
 public:
-  HintNameChunk(StringRef n, uint16_t h) : name(n), hint(h) {}
+  HintNameChunk(StringRef n, uint16_t h) : name(n), hint(h) {
+    setAlignment(2);
+  }
 
   size_t getSize() const override {
     // Starts with 2 byte Hint field, followed by a null-terminated string,
@@ -615,7 +617,9 @@ public:
                        Chunk *d, Chunk *a, Chunk *n, Chunk *o)
       : baseOrdinal(baseOrdinal), maxOrdinal(maxOrdinal),
         nameTabSize(nameTabSize), dllName(d), addressTab(a), nameTab(n),
-        ordinalTab(o) {}
+        ordinalTab(o) {
+    setAlignment(4);
+  }
 
   size_t getSize() const override {
     return sizeof(export_directory_table_entry);
@@ -648,7 +652,9 @@ public:
   explicit AddressTableChunk(SymbolTable &symtab, size_t baseOrdinal,
                              size_t maxOrdinal)
       : baseOrdinal(baseOrdinal), size((maxOrdinal - baseOrdinal) + 1),
-        symtab(symtab) {}
+        symtab(symtab) {
+    setAlignment(4);
+  }
   size_t getSize() const override { return size * 4; }
 
   void writeTo(uint8_t *buf) const override {
@@ -680,7 +686,9 @@ private:
 
 class NamePointersChunk : public NonSectionChunk {
 public:
-  explicit NamePointersChunk(std::vector<Chunk *> &v) : chunks(v) {}
+  explicit NamePointersChunk(std::vector<Chunk *> &v) : chunks(v) {
+    setAlignment(4);
+  }
   size_t getSize() const override { return chunks.size() * 4; }
 
   void writeTo(uint8_t *buf) const override {
@@ -698,7 +706,9 @@ class ExportOrdinalChunk : public NonSectionChunk {
 public:
   explicit ExportOrdinalChunk(const SymbolTable &symtab, size_t baseOrdinal,
                               size_t tableSize)
-      : baseOrdinal(baseOrdinal), size(tableSize), symtab(symtab) {}
+      : baseOrdinal(baseOrdinal), size(tableSize), symtab(symtab) {
+    setAlignment(2);
+  }
   size_t getSize() const override { return size * 2; }
 
   void writeTo(uint8_t *buf) const override {
@@ -1122,10 +1132,10 @@ void createEdataChunks(SymbolTable &symtab, std::vector<Chunk *> &chunks) {
       make<ExportDirectoryChunk>(baseOrdinal, maxOrdinal, names.size(), dllName,
                                  addressTab, nameTab, ordinalTab);
   chunks.push_back(dir);
-  chunks.push_back(dllName);
   chunks.push_back(addressTab);
   chunks.push_back(nameTab);
   chunks.push_back(ordinalTab);
+  chunks.push_back(dllName);
   chunks.insert(chunks.end(), names.begin(), names.end());
   chunks.insert(chunks.end(), forwards.begin(), forwards.end());
 }

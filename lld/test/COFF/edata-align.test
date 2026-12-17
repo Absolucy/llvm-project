@@ -1,0 +1,44 @@
+# REQUIRES: ppc
+# Verify that the COFF export directory and its tables (ExportAddressTable,
+# NamePointerTable, OrdinalTable) stay naturally aligned even when preceded by
+# unaligned .rdata data and when the DLL filename has an odd length (e.g.
+# "ntkrnlmp.exe", 13 bytes including NUL). Unaligned export tables corrupt
+# imports under PowerPC little-endian boot/kernel loaders.
+
+# RUN: llvm-mc -triple=powerpcle-pc-windows-msvc -filetype=obj %s -o %t.obj
+# RUN: lld-link /dll /noentry /machine:ppc /out:%t.ntkrnlmp.exe /export:alpha /export:beta %t.obj
+# RUN: llvm-readobj --file-headers --coff-exports %t.ntkrnlmp.exe | FileCheck %s
+# RUN: llvm-objdump -s -j .rdata %t.ntkrnlmp.exe | FileCheck %s --check-prefix=RAW
+
+# Export directory starts at 0x2014 (4-byte aligned after 17 bytes of .rdata).
+# CHECK: ExportTableRVA: 0x2014
+# CHECK: Name: alpha
+# CHECK: Name: beta
+
+# ExportDirectory @ 0x10002014 (40 bytes -> ends 0x1000203c):
+#   +0x0c NameRVA               = 0x2050 (at 0x10002020)
+#   +0x1c ExportAddressTableRVA = 0x203c (at 0x10002030, 4-byte aligned)
+#   +0x20 NamePointerRVA        = 0x2044 (at 0x10002034, 4-byte aligned)
+#   +0x24 OrdinalTableRVA       = 0x204c (at 0x10002038, 2-byte aligned)
+# RAW: 10002020 50200000 01000000 02000000 02000000
+# RAW: 10002030 3c200000 44200000 4c200000
+
+.text
+.globl ..alpha
+..alpha:
+  blr
+.globl ..beta
+..beta:
+  blr
+
+.section .rdata,"dr"
+.p2align 2
+.globl alpha
+alpha:
+  .long ..alpha
+  .long .toc
+.globl beta
+beta:
+  .long ..beta
+  .long .toc
+.byte 0xaa
