@@ -1,0 +1,87 @@
+# REQUIRES: ppc
+# RUN: llvm-mc -triple=powerpcle-pc-windows-msvc -filetype=obj %s -o %t.obj
+# RUN: lld-link /out:%t.exe /subsystem:native /align:0x1000 /base:0x10000 /entry:main %t.obj
+# RUN: llvm-readobj --sections --coff-basereloc %t.exe | FileCheck %s
+
+# Two .pdata entries in one object, ordered opposite their final BeginAddress:
+#   entry 0 (in INIT, higher RVA) has non-null handler + handlerData (5 relocs)
+#   entry 1 (in .text, lower RVA) has null handler + handlerData (3 relocs)
+# After sortExceptionTables(), entry 1 moves to slot 0 (0x3000) and entry 0 moves
+# to slot 1 (0x3014). Base relocations in .reloc must follow the sorted slots.
+
+# CHECK: Name: .pdata
+# CHECK: VirtualAddress: 0x3000
+# CHECK: BaseReloc [
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3000
+# CHECK:   }
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3004
+# CHECK:   }
+# CHECK-NOT: Address: 0x3008
+# CHECK-NOT: Address: 0x300C
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3010
+# CHECK:   }
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3014
+# CHECK:   }
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3018
+# CHECK:   }
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x301C
+# CHECK:   }
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3020
+# CHECK:   }
+# CHECK:   Entry {
+# CHECK:     Type: HIGHLOW
+# CHECK:     Address: 0x3024
+# CHECK:   }
+# CHECK: ]
+
+	.section .rdata,"dr"
+	.globl main
+main:
+	.long ..main
+	.long .toc
+handler_desc:
+	.long ..handler
+	.long .toc
+scope_data:
+	.long 0
+
+	.text
+	.globl ..main
+..main:
+	blr
+.Lmain_end:
+..handler:
+	blr
+
+	.section INIT,"xr"
+..init_fn:
+	blr
+.Linit_end:
+
+	.section .pdata,"dr"
+	.p2align 2
+	.long ..init_fn
+	.long .Linit_end
+	.long handler_desc
+	.long scope_data
+	.long ..init_fn
+
+	.long ..main
+	.long .Lmain_end
+	.long 0
+	.long 0
+	.long ..main

@@ -1885,31 +1885,6 @@ void Writer::assignAddresses() {
         relocSec->addChunk(ctx.dynamicRelocs);
       }
     }
-    // On PowerPC, .pdata entries contain 32-bit VAs with base relocations.
-    // Sort .pdata chunks by their first function's BeginAddress RVA before
-    // assigning RVAs so base relocation offsets collected in .reloc already
-    // match the sorted .pdata layout.
-    if (ctx.config.machine == POWERPC && sec == pdataSec &&
-        !sec->chunks.empty()) {
-      auto getBeginRVA = [](const Chunk *c) -> uint64_t {
-        if (auto *sc = dyn_cast<SectionChunk>(c)) {
-          for (const coff_relocation &rel : sc->getRelocs()) {
-            if ((rel.Type & IMAGE_REL_PPC_TYPEMASK) == IMAGE_REL_PPC_ADDR32 &&
-                rel.VirtualAddress == 0) {
-              if (auto *d = dyn_cast_or_null<Defined>(
-                      sc->file->getSymbol(rel.SymbolTableIndex)))
-                return d->getRVA();
-            }
-          }
-        }
-        return UINT64_MAX;
-      };
-      llvm::stable_sort(sec->chunks, [&](const Chunk *a, const Chunk *b) {
-        return getBeginRVA(a) < getBeginRVA(b);
-      });
-      pdata.first = sec->chunks.front();
-      pdata.last = sec->chunks.back();
-    }
     uint64_t rawSize = 0, virtualSize = 0;
     sec->header.VirtualAddress = rva;
 
@@ -2868,9 +2843,9 @@ void Writer::sortExceptionTable(const ChunkRange &exceptionTable) {
   // a copy and a permutation map. The FIXUP stream needs that map to describe
   // the final RVAs of relocations within .pdata entries.
   if (!ctx.config.emitFixupStream()) {
-    parallelSort(MutableArrayRef<T>(reinterpret_cast<T *>(begin),
-                                    reinterpret_cast<T *>(end)),
-                 compareByBegin);
+    llvm::stable_sort(MutableArrayRef<T>(reinterpret_cast<T *>(begin),
+                                         reinterpret_cast<T *>(end)),
+                      compareByBegin);
     return;
   }
 
@@ -2887,10 +2862,9 @@ void Writer::sortExceptionTable(const ChunkRange &exceptionTable) {
   for (auto [i, entry] : llvm::enumerate(entries))
     sorted.push_back({entry, static_cast<uint32_t>(i)});
 
-  parallelSort(sorted.begin(), sorted.end(),
-               [&](const IndexedEntry &a, const IndexedEntry &b) {
-                 return compareByBegin(a.entry, b.entry);
-               });
+  llvm::stable_sort(sorted, [&](const IndexedEntry &a, const IndexedEntry &b) {
+    return compareByBegin(a.entry, b.entry);
+  });
 
   COFFLinkerContext::PdataSortMap map{exceptionTable.first->getRVA(), sizeof(T),
                                       std::vector<uint32_t>(entries.size())};
@@ -3000,6 +2974,68 @@ void Writer::addBaserels() {
     // Collect all locations for base relocations.
     for (Chunk *c : sec->chunks)
       c->getBaserels(&v);
+    // On PowerPC, .pdata holds absolute VAs and sortExceptionTables() sorts its
+    // 20-byte entries in place after writeSections(). Remap .pdata baserels to
+    // the same sorted order so relocated images keep handler pointers intact.
+    if (ctx.config.machine == POWERPC && pdata.first &&
+        pdata.first->getRVA() >= sec->getRVA() &&
+        pdata.first->getRVA() < sec->getRVA() + sec->getVirtualSize()) {
+      constexpr uint32_t entrySize = 20;
+      uint32_t pdataBase = pdata.first->getRVA();
+      uint32_t pdataEnd = pdata.last->getRVA() + pdata.last->getSize();
+      uint32_t pdataSize = pdataEnd - pdataBase;
+      if (pdataSize > 0 && pdataSize % entrySize == 0) {
+        uint32_t count = pdataSize / entrySize;
+        std::vector<uint32_t> beginVAs(count, 0);
+        for (Chunk *c : sec->chunks) {
+          uint32_t rva = c->getRVA();
+          if (rva < pdataBase || rva + c->getSize() > pdataEnd)
+            continue;
+          auto *sc = dyn_cast<SectionChunk>(c);
+          if (!sc || !sc->hasData)
+            continue;
+          ArrayRef<uint8_t> data = sc->getContents();
+          uint32_t baseEntry = (rva - pdataBase) / entrySize;
+          uint32_t chunkEntries = sc->getSize() / entrySize;
+          for (uint32_t i = 0; i < chunkEntries; ++i) {
+            uint32_t off = i * entrySize;
+            if (off + 4 <= data.size())
+              beginVAs[baseEntry + i] =
+                  *reinterpret_cast<const ulittle32_t *>(data.data() + off);
+          }
+          for (const coff_relocation &rel : sc->getRelocs()) {
+            if (rel.VirtualAddress % entrySize != 0)
+              continue;
+            uint16_t baseType = rel.Type & IMAGE_REL_PPC_TYPEMASK;
+            if (baseType != IMAGE_REL_PPC_ADDR32)
+              continue;
+            if (auto *d = dyn_cast_or_null<Defined>(
+                    sc->file->getSymbol(rel.SymbolTableIndex))) {
+              uint32_t idx = baseEntry + rel.VirtualAddress / entrySize;
+              if (idx < count)
+                beginVAs[idx] +=
+                    static_cast<uint32_t>(d->getRVA() + ctx.config.imageBase);
+            }
+          }
+        }
+        std::vector<uint32_t> order(count);
+        for (uint32_t i = 0; i < count; ++i)
+          order[i] = i;
+        llvm::stable_sort(order, [&](uint32_t a, uint32_t b) {
+          return beginVAs[a] < beginVAs[b];
+        });
+        std::vector<uint32_t> oldToNew(count);
+        for (uint32_t newIdx = 0; newIdx < count; ++newIdx)
+          oldToNew[order[newIdx]] = newIdx;
+        for (Baserel &br : v) {
+          if (br.rva >= pdataBase && br.rva < pdataEnd) {
+            uint32_t off = br.rva - pdataBase;
+            br.rva = pdataBase + oldToNew[off / entrySize] * entrySize +
+                     (off % entrySize);
+          }
+        }
+      }
+    }
     // Add the addresses to .reloc section.
     if (!v.empty())
       addBaserelBlocks(v);
@@ -3010,10 +3046,10 @@ void Writer::addBaserels() {
 // Add addresses to .reloc section. Note that addresses are grouped by page.
 void Writer::addBaserelBlocks(std::vector<Baserel> &v) {
   const uint32_t mask = ~uint32_t(pageSize - 1);
-  uint32_t page = v[0].rva & mask;
-  size_t i = 0, j = 1;
   llvm::sort(v,
              [](const Baserel &x, const Baserel &y) { return x.rva < y.rva; });
+  uint32_t page = v[0].rva & mask;
+  size_t i = 0, j = 1;
   for (size_t e = v.size(); j < e; ++j) {
     uint32_t p = v[j].rva & mask;
     if (p == page)
