@@ -1,0 +1,8 @@
+REQUIRES: powerpc-registered-target
+
+RUN: rm -rf %t && mkdir -p %t
+RUN: llvm-mc -triple=powerpcle-pc-windows-msvc -filetype=obj -o %t/ppc.obj %S/Inputs/a.s
+RUN: llvm-lib /machine:ppc /out:%t/ppc.lib %t/ppc.obj
+RUN: llvm-lib /list %t/ppc.lib | FileCheck %s
+
+CHECK: ppc.obj
