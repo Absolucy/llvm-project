@@ -1598,8 +1598,11 @@ void CodeGenFunction::EmitReturnStmt(const ReturnStmt &S) {
 
   // Returning from an outlined SEH helper is UB, and we already warn on it.
   if (IsOutlinedSEHHelper) {
+    if (const Expr *RV = S.getRetValue())
+      EmitIgnoredExpr(RV);
     Builder.CreateUnreachable();
     Builder.ClearInsertionPoint();
+    return;
   }
 
   // Emit the result value, even if unused, to evaluate the side effects.

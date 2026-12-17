@@ -2,6 +2,7 @@
 // RUN: %clang_cc1 %s -triple i686-pc-win32 -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
 // RUN: %clang_cc1 %s -triple aarch64-windows -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
 // RUN: %clang_cc1 %s -triple thumbv7-windows -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
+// RUN: %clang_cc1 %s -triple powerpcle-pc-windows-msvc -fms-extensions -emit-llvm -O1 -disable-llvm-passes -o - | FileCheck %s
 // NOTE: we're passing "-O1 -disable-llvm-passes" to avoid adding optnone and noinline everywhere.
 
 void abort(void) __attribute__((noreturn));
@@ -285,6 +286,32 @@ void finally_with_func(void) {
 
 // CHECK-LABEL: define internal {{.*}}void @"?fin$0@0@finally_with_func@@"({{[^)]*}})
 // CHECK: call {{.*}}void @cleanup_with_func(ptr noundef @"??_C@_0BC@COAGBPGM@finally_with_func?$AA@")
+
+int side_effect(int);
+int return_expr_in_finally(int param) {
+  int local = 0;
+  __try {
+    local = side_effect(param);
+  } __finally {
+    if (local < 0)
+      return local;
+    if (param < 0)
+      return param;
+    return side_effect(2);
+  }
+  return local;
+}
+
+// CHECK-LABEL: define internal {{.*}}void @"?fin$0@0@return_expr_in_finally@@"({{[^)]*}})
+// CHECK-SAME: [[finally_attrs]]
+// CHECK: %[[local:[^ ]*]] = call ptr @llvm.localrecover(ptr @return_expr_in_finally, ptr %{{[^,]+}}, i32 0)
+// CHECK: %[[param:[^ ]*]] = call ptr @llvm.localrecover(ptr @return_expr_in_finally, ptr %{{[^,]+}}, i32 1)
+// CHECK: load i32, ptr %[[local]]
+// CHECK: unreachable
+// CHECK: load i32, ptr %[[param]]
+// CHECK: unreachable
+// CHECK: call {{.*}}i32 @side_effect(i32 noundef 2)
+// CHECK-NEXT: unreachable
 
 // Look for the absence of noinline.  nounwind is expected; any further
 // attributes should be string attributes.
