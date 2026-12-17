@@ -1,0 +1,22 @@
+# RUN: yaml2obj %p/Inputs/ret42.yaml -o %t.obj
+# RUN: split-file %s %t.dir
+
+# RUN: lld-link /out:%t1.exe /entry:main /def:%t.dir/single.def %t.obj
+# RUN: llvm-readobj --coff-exports %t1.exe | FileCheck %s
+
+# RUN: lld-link /out:%t2.exe /entry:main /def:%t.dir/double.def %t.obj
+# RUN: llvm-readobj --coff-exports %t2.exe | FileCheck %s
+
+# CHECK: Name: main
+
+#--- single.def
+NAME test.exe
+DESCRIPTION 'Windows NT Kernel'
+EXPORTS
+    main
+
+#--- double.def
+NAME test.exe
+DESCRIPTION "Windows NT Kernel"
+EXPORTS
+    main

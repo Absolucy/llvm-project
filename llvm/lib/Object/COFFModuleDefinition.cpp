@@ -38,6 +38,7 @@ enum Kind {
   KwBase,
   KwConstant,
   KwData,
+  KwDescription,
   KwExports,
   KwExportAs,
   KwHeapsize,
@@ -104,9 +105,11 @@ public:
     case ',':
       Buf = Buf.drop_front();
       return Token(Comma, ",");
-    case '"': {
+    case '"':
+    case '\'': {
+      char Quote = Buf[0];
       StringRef S;
-      std::tie(S, Buf) = Buf.substr(1).split('"');
+      std::tie(S, Buf) = Buf.substr(1).split(Quote);
       return Token(Identifier, S);
     }
     default: {
@@ -116,6 +119,7 @@ public:
                    .Case("BASE", KwBase)
                    .Case("CONSTANT", KwConstant)
                    .Case("DATA", KwData)
+                   .Case("DESCRIPTION", KwDescription)
                    .Case("EXPORTS", KwExports)
                    .Case("EXPORTAS", KwExportAs)
                    .Case("HEAPSIZE", KwHeapsize)
@@ -183,6 +187,8 @@ private:
     switch (Tok.K) {
     case Eof:
       return Error::success();
+    case KwDescription:
+      return expect(Identifier, "description string expected");
     case KwExports:
       for (;;) {
         read();
