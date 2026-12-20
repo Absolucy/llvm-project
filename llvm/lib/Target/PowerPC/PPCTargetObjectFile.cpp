@@ -70,14 +70,16 @@ MCSection *PPCWinCOFFTargetObjectFile::SelectSectionForGlobal(
 
   // On Windows NT PowerPC, a function's primary symbol (Foo) is its 8-byte
   // descriptor emitted in .rdata, while its code entry point (..Foo) is
-  // emitted in .text. Use ..Foo as the COMDAT leader for function sections so
-  // associative .rdata/.pdata sections reference the .text COMDAT cleanly.
+  // emitted in .text. Use ..Foo as the COMDAT leader for function sections
+  // (including private functions under -ffunction-sections and aliases to
+  // functions) so associative .rdata/.pdata/.debug$S sections reference the
+  // .text COMDAT instead of self-referencing .rdata.
   const GlobalValue *ComdatGV = GO;
   if (const Comdat *C = GO->getComdat())
     if (const GlobalValue *Named = GO->getParent()->getNamedValue(C->getName()))
       ComdatGV = Named;
 
-  if (isa<Function>(ComdatGV) && !ComdatGV->hasPrivateLinkage()) {
+  if (isa_and_nonnull<Function>(ComdatGV->getAliaseeObject())) {
     MCSymbol *EntrySym = getFunctionEntryPointSymbol(ComdatGV, TM);
     return getContext().getCOFFSection(
         COFFSec->getName(), COFFSec->getCharacteristics(), EntrySym->getName(),
