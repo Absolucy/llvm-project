@@ -60,20 +60,19 @@ getDebugThreadLocalSymbol(const MCSymbol *Sym) const {
                                  getContext());
 }
 
-MCSection *PPCWinCOFFTargetObjectFile::SelectSectionForGlobal(
-    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
-  MCSection *Sec =
-      TargetLoweringObjectFileCOFF::SelectSectionForGlobal(GO, Kind, TM);
+MCSection *PPCWinCOFFTargetObjectFile::remapFunctionComdatSection(
+    MCSection *Sec, const GlobalObject *GO, const TargetMachine &TM) const {
   auto *COFFSec = static_cast<MCSectionCOFF *>(Sec);
   if (!COFFSec || !COFFSec->getCOMDATSymbol())
     return Sec;
 
   // On Windows NT PowerPC, a function's primary symbol (Foo) is its 8-byte
   // descriptor emitted in .rdata, while its code entry point (..Foo) is
-  // emitted in .text. Use ..Foo as the COMDAT leader for function sections
-  // (including private functions under -ffunction-sections and aliases to
-  // functions) so associative .rdata/.pdata/.debug$S sections reference the
-  // .text COMDAT instead of self-referencing .rdata.
+  // emitted in .text (or an explicit code section such as .orpc). Use ..Foo as
+  // the COMDAT leader for function sections (including private functions under
+  // -ffunction-sections, aliases to functions, and explicit-section functions)
+  // so associative .rdata/.pdata/.debug$S sections reference the code COMDAT
+  // instead of self-referencing .rdata.
   const GlobalValue *ComdatGV = GO;
   if (const Comdat *C = GO->getComdat())
     if (const GlobalValue *Named = GO->getParent()->getNamedValue(C->getName()))
@@ -86,6 +85,20 @@ MCSection *PPCWinCOFFTargetObjectFile::SelectSectionForGlobal(
         COFFSec->getSelection(), COFFSec->getUniqueID());
   }
   return Sec;
+}
+
+MCSection *PPCWinCOFFTargetObjectFile::getExplicitSectionGlobal(
+    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  return remapFunctionComdatSection(
+      TargetLoweringObjectFileCOFF::getExplicitSectionGlobal(GO, Kind, TM), GO,
+      TM);
+}
+
+MCSection *PPCWinCOFFTargetObjectFile::SelectSectionForGlobal(
+    const GlobalObject *GO, SectionKind Kind, const TargetMachine &TM) const {
+  return remapFunctionComdatSection(
+      TargetLoweringObjectFileCOFF::SelectSectionForGlobal(GO, Kind, TM), GO,
+      TM);
 }
 
 MCSymbol *PPCWinCOFFTargetObjectFile::getFunctionEntryPointSymbol(

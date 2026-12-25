@@ -32,7 +32,15 @@ namespace llvm {
   /// PPCWinCOFFTargetObjectFile - This implementation is used for
   /// 32-bit little-endian PowerPC Windows NT COFF.
   class PPCWinCOFFTargetObjectFile : public TargetLoweringObjectFileCOFF {
+    MCSection *remapFunctionComdatSection(MCSection *Sec,
+                                          const GlobalObject *GO,
+                                          const TargetMachine &TM) const;
+
   public:
+    MCSection *getExplicitSectionGlobal(const GlobalObject *GO,
+                                        SectionKind Kind,
+                                        const TargetMachine &TM) const override;
+
     MCSection *SelectSectionForGlobal(const GlobalObject *GO, SectionKind Kind,
                                       const TargetMachine &TM) const override;
 

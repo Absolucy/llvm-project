@@ -36,5 +36,13 @@ def:
   ret i32 %v
 }
 
+$orpc_comdat = comdat any
+
+define linkonce_odr i32 @orpc_comdat(i32 %x) section ".orpc" comdat {
+entry:
+  ret i32 %x
+}
+
 ; CHECK-NOT: AssocSection: .rdata
 ; CHECK: AssocSection: .text
+; CHECK: AssocSection: .orpc
