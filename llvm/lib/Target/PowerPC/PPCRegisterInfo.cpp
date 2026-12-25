@@ -1745,16 +1745,26 @@ PPCRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   }
 
   // Replace the FrameIndex with base register with GPR1 (SP) or GPR31 (FP).
-  // On Windows NT PowerPC, prologue CSR spills (FrameSetup) and epilogue CSR
-  // restores (FrameDestroy) must use r1 so RtlVirtualUnwind recognizes spills
-  // and funclets spill/restore CSRs in their own frame while accessing parent
-  // locals and catch objects through r31.
+  // On Windows NT PowerPC, prologue CSR spills (FrameSetup) must use r1 so
+  // RtlVirtualUnwind recognizes spills. Epilogue CSR restores (FrameDestroy)
+  // must use r1 in EH funclets (where r31 holds the parent frame), but must
+  // keep r31/base register in functions with dynamic allocas where r1 moves.
   Register BaseReg =
       FrameIndex < 0 ? getBaseRegister(MF) : getFrameRegister(MF);
-  if (Subtarget.isWinNTABI() &&
-      (MI.getFlag(MachineInstr::FrameSetup) ||
-       MI.getFlag(MachineInstr::FrameDestroy)))
-    BaseReg = PPC::R1;
+  if (Subtarget.isWinNTABI()) {
+    bool ForceSP = MI.getFlag(MachineInstr::FrameSetup);
+    if (MI.getFlag(MachineInstr::FrameDestroy)) {
+      const MachineBasicBlock *MBB = MI.getParent();
+      MachineBasicBlock::const_iterator Term = MBB->getFirstTerminator();
+      bool IsFuncletRet = Term != MBB->end() &&
+                          (Term->getOpcode() == PPC::CLEANUPRET ||
+                           Term->getOpcode() == PPC::CATCHRET);
+      if (IsFuncletRet || !MFI.hasVarSizedObjects())
+        ForceSP = true;
+    }
+    if (ForceSP)
+      BaseReg = PPC::R1;
+  }
   MI.getOperand(FIOperandNum).ChangeToRegister(BaseReg, false);
 
   // If the instruction is not present in ImmToIdxMap, then it has no immediate

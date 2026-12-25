@@ -109,6 +109,19 @@ entry:
   ret void
 }
 
+declare i32 @UseBuf(ptr)
+
+; Verify dynamic alloca functions spill CSRs via r1 in the prologue (for
+; RtlVirtualUnwind) but restore CSRs via the frame pointer r31 in the epilogue
+; since dynamic stack allocation moves r1 below the fixed frame.
+define i32 @DynamicAllocaCSR(i32 %n, i32 %keep) {
+entry:
+  %buf = alloca i8, i32 %n, align 16
+  %r = call i32 @UseBuf(ptr %buf)
+  %sum = add i32 %r, %keep
+  ret i32 %sum
+}
+
 ; ASM-LABEL: .section .rdata,"dr"
 ; ASM: TestEntry:
 ; ASM-NEXT: .long ..TestEntry
@@ -174,6 +187,14 @@ entry:
 ; ASM: stb
 ; ASM: stb
 ; ASM: stb
+; ASM: blr
+
+; ASM-LABEL: ..DynamicAllocaCSR:
+; ASM: stw 31, {{[0-9]+}}(1)
+; ASM: stw 30, {{[0-9]+}}(1)
+; ASM: bl ..UseBuf
+; ASM-NEXT: nop
+; ASM: lwz 30, {{[0-9]+}}(31)
 ; ASM: blr
 
 ; OBJ: Format: COFF-PowerPC
